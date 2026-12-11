@@ -19,7 +19,7 @@ Each release's notes name the commit in `fork.rev`: the fork's `libch-worker` co
 
 ## InodeDB
 
-`libch` depends on `inodedb-client` 0.1 from crates.io, which speaks the protocol of the InodeDB server at `inodedb.rev`: the commit BigHouse pins its `inodedb` submodule to, which the dev stack runs and the preflight checks. To move to a server whose protocol differs, move `inodedb.rev`, BigHouse's submodule and the client's version together.
+`libch` re-exports `inodedb-client` 0.2 from crates.io as `libch::inodedb`. The dev stack runs the server at `inodedb.rev`, which the preflight checks against BigHouse's `inodedb` submodule. To move to a server whose protocol differs, move `inodedb.rev`, BigHouse's submodule and the client's version together.
 
 ## Setup on external services
 

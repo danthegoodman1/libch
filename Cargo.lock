@@ -601,9 +601,9 @@ dependencies = [
 
 [[package]]
 name = "inodedb-client"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "259c3feaa5e18e3121392b2a18189180022edbd9f29549ecfa614fcef755eac3"
+checksum = "02e079d1b7b0af7ced735d1ba9a005bb4fc51a3d01093480e254e148a7c474f6"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
@@ -617,18 +617,19 @@ dependencies = [
 
 [[package]]
 name = "inodedb-core"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d37efd573f0046302cdf511f8ccb79fa63f77967db7b9020fd0863f6ddee0f4"
+checksum = "c5639dd2e5c918520fcb6de297b1808b692ce8c0253c802dd53aa87dfb39ec87"
 dependencies = [
  "bytes",
+ "xxhash-rust",
 ]
 
 [[package]]
 name = "inodedb-proto"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "755a91ef06a24dcac2262311906708a51b9187f9d26a53b0e0a03641ee1458ef"
+checksum = "cdf197ae8ad33ccd2f6febf951668e5a86cab54a14a0a9e3ce4317ee0d580ebe"
 dependencies = [
  "prost",
  "tonic",
@@ -637,9 +638,9 @@ dependencies = [
 
 [[package]]
 name = "inodedb-transport"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87181aa3bd74e97f86c23697686cbd25795b7c55bff2a313474badca4031a46b"
+checksum = "e0a3f4313e3062c038a36412e44d1219f2c32204329e248e0a513b25393fbef6"
 dependencies = [
  "bytes",
  "h2",
@@ -1753,6 +1754,12 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yoke"
