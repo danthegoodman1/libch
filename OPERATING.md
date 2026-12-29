@@ -50,7 +50,7 @@ Names stay in InodeDB, and some come from data: a part's name holds its partitio
 - Mint them to outlast an operation's wait for its turn and its deadline (10 minutes unless `with_deadline` says otherwise), and a server's whole life.
 - An operation whose credentials run out before its last request to S3 fails with an `Err` that gives S3's code. What it had committed stays, as an insert's part does when its view's target fails. Send it again under the same token with new credentials.
 - A server whose reads S3 refuses fails to attach, and one that has attached keeps the parts it had. No part is set aside as broken, so a server with new credentials finds them all.
-- Workers and the exclusive writer read, write, delete and list. Read-only servers and `Catalog` read. `check::tenant` reads, and `check::orphans` lists as well.
+- Workers and the exclusive writer read, write, delete and list. Read-only servers and `Catalog` read. Let every credential list the bucket too: S3 answers 404 for a missing object only to one that may, and 403 to others, which looks like credentials that have run out. `check::tenant` reads, and `check::orphans` lists as well.
 
 libch signs its requests in their headers and shows no credential in an error or in `Debug` output. A server's directory holds its config, credentials included, and is its user's alone.
 
