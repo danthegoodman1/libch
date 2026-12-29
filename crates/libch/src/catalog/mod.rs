@@ -12,8 +12,9 @@
 //! ```
 //!
 //! The disk keeps a definition of up to 16 KiB in its file's value, which a listing brings. A larger one lives
-//! in S3, and a catalog made by [`Catalog::connect`] reads it from there: one read each time it lists the
-//! definition's database.
+//! in S3, as does every definition of a tenant with [`SmallFiles::Bucket`](crate::SmallFiles::Bucket). A catalog
+//! made by [`Catalog::connect`] reads those from there: one read each time it lists the definition's database.
+//! The parts are directories, whose names InodeDB always holds.
 //!
 //! # Finding the tables that merges would help
 //!
@@ -38,19 +39,23 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! A scheduler without a tenant's S3 credentials asks [`Catalog::crowded_partitions`], which reads InodeDB alone
+//! and names each table by its UUID.
 
 mod coord;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
+use futures_util::future::try_join_all;
 use inodedb::{Client, Entry, FsError, Kind, List, Listing, Version};
 
 pub use coord::{Claim, ClaimState, Coordination, Counter, Owner, OwnerMode, Token};
 
 use crate::disk::{Record, Value, ValueKind};
 use crate::part::{PartInfo, PartSet};
-use crate::s3::S3Client;
+use crate::s3::{CONCURRENCY, S3Client};
 use crate::tenant::S3Location;
 use crate::writer::TableName;
 use crate::{Error, Tenant};
@@ -172,6 +177,24 @@ pub struct CrowdedTable {
     pub partitions: Vec<PartitionParts>,
 }
 
+/// [`CrowdedTable`] as InodeDB alone tells it: the table's name is in its definition, which may live in S3.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrowdedPartitions {
+    /// The table's UUID, as [`Table::uuid`] gives it.
+    pub table_uuid: String,
+    /// The partitions over the threshold, the fullest first.
+    pub partitions: Vec<PartitionParts>,
+}
+
+/// A definition file, read.
+struct Definition {
+    /// What it defines, a database or a table.
+    name: String,
+    text: String,
+    uuid: String,
+    version: Version,
+}
+
 /// Reads a tenant's catalog under one key.
 #[derive(Clone)]
 pub struct Catalog {
@@ -203,8 +226,8 @@ impl std::fmt::Debug for Catalog {
 }
 
 impl Catalog {
-    /// A catalog over a client whose key is rooted at the tenant's directory. It reads what InodeDB holds, so
-    /// it reads a definition of up to 16 KiB; [`Catalog::connect`] makes one that reads larger ones from S3.
+    /// A catalog over a client whose key is rooted at the tenant's directory. It reads what InodeDB holds, and
+    /// refuses a definition or a row count that lives in S3; [`Catalog::connect`] makes one that reads those too.
     pub fn new(client: Client) -> Catalog {
         Catalog { client, blobs: None }
     }
@@ -229,23 +252,9 @@ impl Catalog {
 
     /// The tenant's databases, by name.
     pub async fn databases(&self) -> Result<Vec<Database>, Error> {
-        let Some(listing) = self.list("tree/metadata", true).await? else { return Ok(Vec::new()) };
-        let mut databases = Vec::new();
-        for entry in &listing.entries {
-            let file_name = entry.name_lossy();
-            let Some(escaped) = file_name.strip_suffix(".sql") else { continue };
-            if entry.kind != Kind::File {
-                continue;
-            }
-            let name = unescape_file_name(escaped);
-            if SERVER_DATABASES.contains(&name.as_str()) {
-                continue;
-            }
-            let path = format!("tree/metadata/{file_name}");
-            let definition = self.definition_text(entry, &path).await?;
-            let uuid = definition_uuid(&definition).ok_or_else(|| Error::format(&path, "holds a database definition without a UUID"))?;
-            databases.push(Database { name, uuid, definition });
-        }
+        let definitions = self.definitions("tree/metadata", &SERVER_DATABASES).await?;
+        let mut databases: Vec<Database> =
+            definitions.into_iter().map(|Definition { name, text, uuid, .. }| Database { name, uuid, definition: text }).collect();
         databases.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(databases)
     }
@@ -256,41 +265,57 @@ impl Catalog {
 
     /// A database's tables, views and dictionaries, by name.
     pub async fn tables(&self, database: &Database) -> Result<Vec<Table>, Error> {
-        let directory = format!("tree/{}", database.path());
-        let Some(listing) = self.list(&directory, true).await? else { return Ok(Vec::new()) };
-        let mut tables = Vec::new();
-        for entry in &listing.entries {
-            let file_name = entry.name_lossy();
-            let Some(escaped) = file_name.strip_suffix(".sql") else { continue };
-            if entry.kind != Kind::File {
-                continue;
-            }
-            let path = format!("{directory}/{file_name}");
-            let definition = self.definition_text(entry, &path).await?;
-            let uuid = definition_uuid(&definition).ok_or_else(|| Error::format(&path, "holds a table definition without a UUID"))?;
-            let inode = entry.inode.as_ref().ok_or_else(|| Error::format(&path, "came back from the listing without its attributes"))?;
-            tables.push(Table {
-                name: TableName::new(database.name.clone(), unescape_file_name(escaped)),
-                uuid,
-                kind: definition_kind(&definition),
-                engine: definition_engine(&definition),
-                definition,
-                definition_version: inode.version,
-            });
-        }
+        let definitions = self.definitions(&format!("tree/{}", database.path()), &[]).await?;
+        let mut tables: Vec<Table> = definitions
+            .into_iter()
+            .map(|definition| Table {
+                name: TableName::new(database.name.clone(), definition.name),
+                uuid: definition.uuid,
+                kind: definition_kind(&definition.text),
+                engine: definition_engine(&definition.text),
+                definition: definition.text,
+                definition_version: definition.version,
+            })
+            .collect();
         tables.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(tables)
     }
 
-    /// The text of a definition file. The disk keeps a definition of up to 16 KiB inline in the file's value,
-    /// which the listing brings, and a larger one in blobs, which cost a read from S3 each.
-    async fn definition_text(&self, entry: &Entry, path: &str) -> Result<String, Error> {
-        let value = Value::decode(entry_value(entry, path)?, path)?;
-        let bytes = match value.inline_bytes(path)? {
-            Some(bytes) => bytes,
-            None => self.blob_bytes(&value, path).await?,
+    /// Reads a directory's definition files, but for the names in `except`.
+    async fn definitions(&self, directory: &str, except: &[&str]) -> Result<Vec<Definition>, Error> {
+        let Some(listing) = self.list(directory, true).await? else { return Ok(Vec::new()) };
+        let files = listing.entries.iter().filter(|entry| entry.kind == Kind::File).filter_map(|entry| {
+            let file_name = entry.name_lossy();
+            let name = unescape_file_name(file_name.strip_suffix(".sql")?);
+            (!except.contains(&name.as_str())).then(|| (entry, name, format!("{directory}/{file_name}")))
+        });
+        let read = |(entry, name, path): (&Entry, String, String)| {
+            let version = entry.inode.as_ref().map(|inode| inode.version);
+            let value = entry.value.clone();
+            async move {
+                let version = version.ok_or_else(|| Error::format(&path, "came back from the listing without its attributes"))?;
+                let value = value.ok_or_else(|| Error::format(&path, "came back from the listing without its value"))?;
+                let text =
+                    String::from_utf8(self.file_bytes(&value, &path).await?).map_err(|_| Error::format(&path, "holds a definition that is not UTF-8"))?;
+                let uuid = definition_uuid(&text).ok_or_else(|| Error::format(&path, "holds a definition without a UUID"))?;
+                Ok::<_, Error>(Definition { name, text, uuid, version })
+            }
         };
-        String::from_utf8(bytes).map_err(|_| Error::format(path, "holds a definition that is not UTF-8"))
+        let files: Vec<_> = files.collect();
+        let mut definitions = Vec::with_capacity(files.len());
+        for chunk in files.chunks(CONCURRENCY) {
+            definitions.extend(try_join_all(chunk.iter().cloned().map(read)).await?);
+        }
+        Ok(definitions)
+    }
+
+    /// The bytes of the file whose value InodeDB holds as `value`: from the value itself, or from S3.
+    async fn file_bytes(&self, value: &[u8], path: &str) -> Result<Vec<u8>, Error> {
+        let value = Value::decode(value, path)?;
+        match value.inline_bytes(path)? {
+            Some(bytes) => Ok(bytes),
+            None => self.blob_bytes(&value, path).await,
+        }
     }
 
     /// The bytes of a file whose value names blobs.
@@ -312,8 +337,12 @@ impl Catalog {
             return Ok(record.inline);
         }
         let mut bytes = Vec::new();
-        for key in record.object_keys(&blobs.location.key_prefix()) {
-            bytes.extend_from_slice(&s3.get(&key).await?.ok_or_else(|| stored(&key))?);
+        for (blob, key) in record.blobs.iter().zip(record.object_keys(&blobs.location.key_prefix())) {
+            let stored = s3.get(&key).await?.ok_or_else(|| stored(&key))?;
+            if stored.len() as u64 != blob.size {
+                return Err(Error::format(path, format!("records {} bytes for the blob `{key}`, and S3 holds {}", blob.size, stored.len())));
+            }
+            bytes.extend_from_slice(&stored);
         }
         Ok(bytes)
     }
@@ -365,27 +394,30 @@ impl Catalog {
     /// The table's parts, sorted into active and covered, from the names in its directory alone. This is the
     /// cheapest view of a table's parts: one listing that reads no attribute and no counter.
     pub async fn part_set(&self, table: &Table) -> Result<PartSet, Error> {
-        let directory = format!("tree/{}", table.data_path());
-        let Some(listing) = self.list(&directory, false).await? else { return Ok(PartSet::default()) };
-        let parts = listing.entries.iter().filter(|entry| entry.kind == Kind::Dir).filter_map(|entry| PartInfo::parse(&entry.name_lossy()));
-        Ok(PartSet::of(parts))
+        self.parts_under(&table.data_path()).await
     }
 
-    /// The rows in a table's active parts, from each part's `count.txt`: one small read a part and no
-    /// ClickHouse process. A control plane checks a tenant's totals with it. A part that housekeeping removes
-    /// between the listing and its read fails the call, and the caller reads again.
+    async fn parts_under(&self, data_path: &str) -> Result<PartSet, Error> {
+        Ok(PartSet::of(self.names(&format!("tree/{data_path}"), Kind::Dir).await?.iter().filter_map(|name| PartInfo::parse(name))))
+    }
+
+    /// The rows in a table's active parts, from each part's `count.txt`: one small read a part, a second one from
+    /// S3 where the tenant keeps small files there, and no ClickHouse process. A control plane checks a tenant's
+    /// totals with it. A part that housekeeping removes between the listing and its read fails the call, and the
+    /// caller reads again.
     pub async fn rows(&self, table: &Table) -> Result<u64, Error> {
-        let mut rows = 0;
-        for part in self.part_set(table).await?.active {
+        let count = |part: &PartInfo| {
             let path = format!("tree/{}/{}/count.txt", table.data_path(), part.name());
-            let file = self.client.read(path.as_str()).await?;
-            let count = Value::decode(&file.value, &path)?
-                .inline_bytes(&path)?
-                .ok_or_else(|| Error::Other(format!("`{path}` keeps its bytes in S3, where a part's row count is inline")))?;
-            rows += std::str::from_utf8(&count)
-                .ok()
-                .and_then(|text| text.trim().parse::<u64>().ok())
-                .ok_or_else(|| Error::Other(format!("`{path}` holds no row count")))?;
+            async move {
+                let file = self.client.read(path.as_str()).await?;
+                let count = self.file_bytes(&file.value, &path).await?;
+                let count = std::str::from_utf8(&count).ok().and_then(|text| text.trim().parse::<u64>().ok());
+                count.ok_or_else(|| Error::Other(format!("`{path}` holds no row count")))
+            }
+        };
+        let mut rows = 0;
+        for chunk in self.part_set(table).await?.active.chunks(CONCURRENCY) {
+            rows += try_join_all(chunk.iter().map(count)).await?.iter().sum::<u64>();
         }
         Ok(rows)
     }
@@ -404,6 +436,42 @@ impl Catalog {
             }
         }
         Ok(crowded)
+    }
+
+    /// The partitions that hold more than `threshold` active parts, by their tables' UUIDs, from InodeDB alone:
+    /// a listing or two for each table and database, and no S3 credentials. A scheduler learns from it which
+    /// tenants to compact, and the job that holds a tenant's credentials asks [`Catalog::crowded_tables`].
+    ///
+    /// The parts of a dropped table are left out while they wait for their removal.
+    pub async fn crowded_partitions(&self, threshold: usize) -> Result<Vec<CrowdedPartitions>, Error> {
+        // Read before the parts, so a table dropped in between still counts, as it did when the call began.
+        let dropped = self.names("tree/metadata_dropped", Kind::File).await?;
+        let prefixes = self.names("tree/store", Kind::Dir).await?;
+        let mut uuids = Vec::new();
+        for chunk in prefixes.chunks(CONCURRENCY) {
+            uuids.extend(try_join_all(chunk.iter().map(|prefix| async move { self.names(&format!("tree/store/{prefix}"), Kind::Dir).await })).await?);
+        }
+        // A dropped table's definition is `{database}.{table}.{uuid}.sql`.
+        let live = |uuid: &String| uuid.is_ascii() && !dropped.iter().any(|file| file.strip_suffix(".sql").is_some_and(|name| name.ends_with(uuid.as_str())));
+        let uuids: Vec<String> = uuids.into_iter().flatten().filter(live).collect();
+
+        let mut crowded = Vec::new();
+        for chunk in uuids.chunks(CONCURRENCY) {
+            let parts = try_join_all(chunk.iter().map(|uuid| async move { self.parts_under(&store_path(uuid)).await })).await?;
+            for (uuid, parts) in chunk.iter().zip(parts) {
+                let partitions = over_threshold(&parts, threshold);
+                if !partitions.is_empty() {
+                    crowded.push(CrowdedPartitions { table_uuid: uuid.clone(), partitions });
+                }
+            }
+        }
+        Ok(crowded)
+    }
+
+    /// The names of one kind in a directory, and none when it is absent.
+    async fn names(&self, directory: &str, kind: Kind) -> Result<Vec<String>, Error> {
+        let listing = self.list(directory, false).await?;
+        Ok(listing.map(|listing| listing.entries.iter().filter(|entry| entry.kind == kind).map(Entry::name_lossy).collect()).unwrap_or_default())
     }
 
     /// The names in one part's directory.

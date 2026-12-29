@@ -9,11 +9,41 @@
 //! of the crate needs no `protoc`. A test in `libch-testkit` (`tests/proto.rs`) generates it again and fails when
 //! the two differ.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 
 pub use prost::Message;
 
 include!("proto/libch.v1.rs");
+
+/// Shows the tenant without its key.
+impl fmt::Debug for Tenant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tenant").field("inodedb_endpoint", &self.inodedb_endpoint).field("storage", &self.storage).finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for tenant::Storage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            tenant::Storage::S3(s3) => f.debug_tuple("S3").field(s3).finish(),
+            tenant::Storage::BucketOnly(s3) => f.debug_tuple("BucketOnly").field(s3).finish(),
+        }
+    }
+}
+
+/// Shows the location without its credentials.
+impl fmt::Debug for S3 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .field("url_style", &self.url_style())
+            .finish_non_exhaustive()
+    }
+}
 
 /// The size of a frame's length prefix.
 pub const FRAME_HEADER: usize = 4;
@@ -81,7 +111,7 @@ mod tests {
     #[test]
     fn a_message_round_trips_through_a_frame() {
         let request = Request {
-            tenant: Some(Tenant { inodedb_endpoint: "127.0.0.1:7170".into(), inodedb_key: "1.abc".into(), s3: None }),
+            tenant: Some(Tenant { inodedb_endpoint: "127.0.0.1:7170".into(), inodedb_key: "1.abc".into(), storage: None }),
             settings_xml: "<merge_tree/>".into(),
             operation: Some(request::Operation::Insert(Insert {
                 table: Some(TableName { database: "d".into(), table: "events".into() }),
@@ -94,6 +124,17 @@ mod tests {
         assert_eq!(u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize, frame.len() - 4);
         let read = read_frame(&mut frame.as_slice()).unwrap().unwrap();
         assert_eq!(Request::decode(read.as_slice()).unwrap(), request);
+    }
+
+    #[test]
+    fn debug_output_of_a_request_hides_its_credentials() {
+        let s3 = S3 { bucket: "acme".into(), access_key: "AKID".into(), secret_key: "hunter2".into(), session_token: "hunter3".into(), ..S3::default() };
+        for storage in [tenant::Storage::S3(s3.clone()), tenant::Storage::BucketOnly(s3)] {
+            let tenant = Tenant { inodedb_endpoint: "127.0.0.1:7170".into(), inodedb_key: "1.hunter1".into(), storage: Some(storage) };
+            let shown = format!("{:?}", Request { tenant: Some(tenant), ..Request::default() });
+            assert!(shown.contains("acme") && shown.contains("127.0.0.1:7170"), "{shown}");
+            assert!(!["AKID", "hunter1", "hunter2", "hunter3"].iter().any(|secret| shown.contains(secret)), "{shown}");
+        }
     }
 
     #[test]

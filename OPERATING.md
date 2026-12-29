@@ -7,13 +7,13 @@ What a service built on libch runs, what each call can answer, and what stays wi
 | Part | What it is | Who runs it |
 | --- | --- | --- |
 | An InodeDB store | The file tree of every tenant's disk, and the coordination files writers share. | You. |
-| An S3 bucket | The blobs of every file too large for InodeDB, under a prefix for each tenant. | You. |
+| An S3 bucket, shared or one for each tenant | The blobs of every file too large for InodeDB, or of every file, under a prefix for each tenant, which a bucket of its own can do without. | You. |
 | The fork's `clickhouse` binary | The worker (`clickhouse libch-worker`) and the stock server, in one program. | libch starts both. |
 | A pool of workers | Processes that each serve one operation on one tenant. | `libch::pool::Pool`. |
 | A stock exclusive writer | A ClickHouse server that owns a tenant's disk while it runs DDL or a mutation. | `libch::stock::Exclusive`, when you call it. |
 | Read-only servers | ClickHouse servers that attach a tenant under a read key and answer queries. | `libch::stock::Fleet`, or BigHouse's fleets. |
 
-A tenant is a directory in a store and a prefix in a bucket (`libch::Tenant`). Nothing runs for a tenant between operations.
+A tenant is a directory in a store and a prefix in a bucket, or a whole bucket (`libch::Tenant`). Nothing runs for a tenant between operations.
 
 ## Keys
 
@@ -24,7 +24,40 @@ Every operation runs under an InodeDB key rooted at its tenant's directory, so t
 - A key that expires mid-operation fences it the same way.
 - Run InodeDB at `eeca4a0` or later for a store of many tenants. Housekeeping removes a directory for each covered part, and on `be669f1` the store's one writer walked every live key for each directory removed: with 20,000 keys alive, a run fell from 230 inserts a second to 15 once housekeeping began. On `3f4ff2d` a removal still walked every key's root, and housekeeping alone removed 95 part directories a second with 10,000 keys alive. From `eeca4a0` a removal searches only the key roots that cover the directory, and the same housekeeping removes 2,300.
 - Build InodeDB inside its own repository, where its `.cargo/config.toml` makes SQLite sync with `fdatasync`. A build from elsewhere through `--manifest-path` misses that file and syncs with `fsync`: on a drive, tenant setup takes 45% longer and inserts run a tenth slower (`BENCHMARKS.md`, section Demo).
-- Give each tenant S3 credentials scoped to its prefix. A worker holds the credentials its request names and looks for no others: libch starts it with an empty environment and points the AWS SDK away from credential files and the metadata service.
+- Give each tenant S3 credentials scoped to its prefix (section S3). A worker holds the credentials its request names and looks for no others: libch starts it with an empty environment and points the AWS SDK away from credential files and the metadata service.
+
+## S3
+
+`Tenant::small_files` says where a tenant's writers put files of up to 16 KiB.
+
+- **`SmallFiles::InodeDb`** keeps them in InodeDB, so a small insert makes few requests to S3 or none.
+- **`SmallFiles::Bucket`** keeps every file in the bucket. InodeDB then holds names, sizes, times, blob keys and coordination files, and none of the tenant's rows, indexes, statistics or table definitions.
+
+Choose `Bucket` for a tenant whose contents may not enter the store, from its first write, and give every writer the same choice. A tenant that changes later keeps the files InodeDB already holds until something rewrites them: a mutation links or copies the files it leaves alone, so start such a tenant afresh. `check::inline_files` finds what InodeDB holds, removed files that await clearing included, from InodeDB alone and under a key with the `write` grant.
+
+What `Bucket` changes:
+
+- Each file of a part is a request. An insert of 1,000 rows into a table of three columns writes 11 objects and reads 3; through a projection and a view it writes 34 and reads 5. Neither grows with the table's parts. Gather rows into larger batches.
+- A server that attaches the tenant reads some 8 small files for each active part, and 18 where the table has a projection. It loads parts side by side: with 20 ms to S3 and back, 11 parts attached in 0.3 s, and in 0.5 s with a projection and a view.
+- A worker's `plan` reads the same files for every active part of its table, 16 parts at once: with 20 ms to S3 and back, 100 parts took 1.6 s, and 3.2 s with a projection. A `merge` reads them for its sources and then reads the sources' rows one part after another: 10 parts took 1.8 s, and 99 parts with a projection 22 s. Compact before parts gather, and run workers near the bucket.
+- Reading a table's definition needs S3, so every `Catalog` method that takes or returns a table by its name needs `Catalog::connect` and the tenant's credentials. A scheduler without them calls `Catalog::crowded_partitions`.
+- A small insert that dies before its commit leaves its blobs behind, as a large one does (section What kills leave behind).
+
+Names stay in InodeDB, and some come from data: a part's name holds its partition's value when that is a number or a date, and a `JSON` column's files can be named for its paths. Keep confidential values out of partition keys, `JSON` paths and insert tokens. ClickHouse can quote a row it fails to parse, so treat an operation's error as the tenant's data.
+
+**Temporary credentials.** Set `S3Credentials::session_token`. Nothing renews them:
+
+- Mint them to outlast an operation's wait for its turn and its deadline (10 minutes unless `with_deadline` says otherwise), and a server's whole life.
+- An operation whose credentials run out before its last request to S3 fails with an `Err` that gives S3's code. What it had committed stays, as an insert's part does when its view's target fails. Send it again under the same token with new credentials.
+- A server whose reads S3 refuses fails to attach, and one that has attached keeps the parts it had. No part is set aside as broken, so a server with new credentials finds them all.
+- Workers and the exclusive writer read, write, delete and list. Read-only servers and `Catalog` read. `check::tenant` reads, and `check::orphans` lists as well.
+- Let every credential of a tenant with a bucket of its own list that bucket. S3 answers 404 for a missing object only to one that may, and 403 to others, which looks like credentials that have run out. In a bucket that tenants share, a listing shows the names of other tenants' objects, so allow it under the tenant's prefix alone.
+
+libch signs its requests in their headers and shows no credential in an error or in `Debug` output. A server's directory holds its config, credentials included, and is its user's alone.
+
+**URL style.** `UrlStyle::VirtualHosted` names the bucket in the host, as buckets on Tigris created since February 19, 2025 need: set `endpoint` to `https://t3.storage.dev` and `region` to `auto`. An egress policy by host then has to allow `{bucket}.t3.storage.dev`. `UrlStyle::Path` names it in the path, as most caches and self-hosted services take it. Blob keys are the same in both, so writers can use the bucket while readers of the same tenant go through a cache: give the readers a `Tenant` that differs in `s3.endpoint`, `s3.url_style` and `s3.credentials`.
+
+**Consistency.** Give a tenant a bucket where every worker and server reads what another has just written. ClickHouse takes a part whose object is missing for a broken one: a reader answers without it, and a stock writer that attaches moves it to `detached`. On Tigris, single-region and multi-region buckets are consistent from every region. Global and dual-region buckets are consistent within one region, so keep such a tenant's workers and servers together.
 
 ## The pool
 
@@ -98,7 +131,7 @@ The `metrics` feature adds `libch::metrics::Metrics`, an observer that records e
 
 The caller schedules. A recipe that works:
 
-1. Count the batches each tenant takes. Every few batches, call `Catalog::crowded_tables(threshold)`, which costs one listing a table and no ClickHouse process.
+1. Count the batches each tenant takes. Every few batches, call `Catalog::crowded_tables(threshold)`, which costs one listing a table and no ClickHouse process. `Catalog::crowded_partitions` counts the same parts with no S3 credentials and names tables by UUID, so a scheduler can learn from it which tenants to compact, and leave `crowded_tables` to the job that holds the tenant's credentials.
 2. For each crowded table, `plan`, then `merge` each candidate. A plan loads every part of its table, at about half a millisecond of CPU and three InodeDB calls a part: 71 ms at 100 parts, 273 ms at 500, 5 s at 10,000. A stock server pays the same for each part once, at boot, and then selects from memory; a plan pays on every call. So plan the tables the catalog names and keep them compacted.
 3. After the grace period (`old_parts_lifetime`), `housekeep` each table that merged. Covered parts stay that long for queries that began before the merge.
 4. When `Housekept::blobs_remain` is set, housekeep again: the call stopped with freed files still coming.
@@ -116,7 +149,7 @@ InodeDB holds a freed file's blobs back while any reader that started before the
 - **Limits on a table's parts move to you.** A server delays or refuses an insert by the parts a table holds: `parts_to_delay_insert`, `parts_to_throw_insert`, `max_parts_in_total`, `inactive_parts_to_delay_insert`, `inactive_parts_to_throw_insert`, `max_avg_part_size_for_too_many_parts`, `dead_blobs_to_delay_insert` and `dead_blobs_to_throw_insert`. A worker loads no part, so none fires. Read the counts from `Catalog::crowded_tables` and hold a tenant back yourself.
 - **Limits on the batch stay.** `max_partitions_per_insert_block`, constraints, `max_insert_block_size` and the format's own limits apply as on a server.
 - **A part of more than 4,096 files commits in stages.** A part's files of up to 16 KiB travel in the commit that makes it, and the disk moves the largest to blobs until the commit fits InodeDB's limits. A part of up to 4,096 files makes one commit. A larger one, such as a wide part of thousands of columns, or of a `JSON` column that keeps 1,024 paths at ten files a path, commits its files in stages under its temporary directory, about 4,000 files a commit, and its last commit publishes the part: three commits for 10,000 files. A `housekeep` whose `temporary_directories_lifetime` is shorter than the gap between two of those commits removes the directory under the operation, which then ends with ClickHouse's `ABORTED` (code 236) and commits nothing; sent again, it writes a new part.
-- **A table definition over 16 KiB costs the catalog a read from S3.** The disk keeps a larger definition, as of a table of several hundred columns, in a blob. `Catalog::connect` reads it from the tenant's S3 location each time it lists the definition's database; a catalog made by `Catalog::new` has no S3 location and refuses the table.
+- **A table definition over 16 KiB costs the catalog a read from S3,** as does every definition of a tenant with `SmallFiles::Bucket`. The disk keeps a larger definition, as of a table of several hundred columns, in a blob. `Catalog::connect` reads it from the tenant's S3 location each time it lists the definition's database; a catalog made by `Catalog::new` has no S3 location and refuses the table.
 - **One insert in flight for each table is cheapest.** Inserts into one table take block numbers from one counter, and concurrent ones retry on conflict. Gather a busy tenant's rows into its next batch.
 
 ## What goes to a stock exclusive writer
@@ -172,7 +205,7 @@ Serve tenants who do not trust each other from sandboxed workers. Without the sa
 
 A worker killed mid-operation commits nothing or everything, and the same request sent again finishes the work. What it can leave:
 
-- **Blobs nothing names.** An insert killed after it uploaded a part's blobs and before its commit, a merge killed before its commit, and a merge that lost its claims or was fenced each leave what they uploaded in S3. Small parts keep their files in InodeDB (up to 16 KB a file) and leave nothing.
+- **Blobs nothing names.** An insert killed after it uploaded a part's blobs and before its commit, a merge killed before its commit, and a merge that lost its claims or was fenced each leave what they uploaded in S3. Files of up to 16 KB stay in InodeDB and leave nothing, unless the tenant has `SmallFiles::Bucket`.
 - **A temporary directory** in the table, from a merge killed before its commit, or from an insert killed between the stages of a part of more than 4,096 files. `housekeep` removes it after `temporary_directories_lifetime`, with the files its stages committed.
 - **Claims** on a dead merge's sources, which run out.
 
@@ -180,4 +213,4 @@ A worker killed mid-operation commits nothing or everything, and the same reques
 
 ## Checking a tenant
 
-`check::tenant` reads InodeDB and S3 and runs beside live writers: no two active parts intersect, block numbers are unique and at or below the counter, every part has its files, and every blob a file names exists at its size. `check::stock_load` has a fresh stock exclusive writer load the disk and run `CHECK TABLE`; it fences other writers, so run it when they have stopped, and call `share` after it.
+`check::tenant` reads InodeDB and S3 and runs beside live writers: no two active parts intersect, block numbers are unique and at or below the counter, every part has its files, every blob a file names exists at its size, and InodeDB holds no file's bytes for a tenant with `SmallFiles::Bucket`. `check::stock_load` has a fresh stock exclusive writer load the disk and run `CHECK TABLE`; it fences other writers, so run it when they have stopped, and call `share` after it.

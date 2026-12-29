@@ -5,9 +5,9 @@
 
 use std::time::{Duration, Instant};
 
-use libch::Writer;
 use libch::check;
 use libch::worker::OpWriter;
+use libch::{SmallFiles, Writer};
 use libch_testkit::ops::{assert_clean, fail_point, insert, merge, short_grace, stored, tenant_with_parts};
 use libch_testkit::schema::{batch, events};
 
@@ -21,13 +21,15 @@ fn doomed_at(writer: &OpWriter, point: &str) -> OpWriter {
 #[tokio::test]
 async fn operations_that_finish_leave_no_orphan() {
     let (fixture, writer) = tenant_with_parts(0).await;
+    // The server that made the tables may leave a blob it freed, while a lease of another test's holds it back.
+    let empty = check::orphans(&fixture.tenant, &fixture.key).await.unwrap();
     for index in 0..3 {
         assert!(insert(&writer, &batch(index, LARGE)).await.unwrap().is_committed());
     }
     let written = check::orphans(&fixture.tenant, &fixture.key).await.unwrap();
-    assert!(written.named > 0, "the parts keep blobs in S3: {written}");
-    assert_eq!((written.freed, written.orphans.len()), (0, 0), "{written}");
-    assert_eq!(written.stored, written.named, "{written}");
+    assert!(written.named > empty.named, "the parts keep blobs in S3: {written}");
+    assert_eq!((written.freed, written.orphans.len()), (empty.freed, 0), "{written}");
+    assert_eq!(written.stored, written.named + written.freed, "{written}");
 
     // A merge writes its part's blobs, and housekeeping frees its sources' blobs and removes them from S3.
     let sources = ["202611_1_1_0", "202611_2_2_0", "202611_3_3_0"];
@@ -73,7 +75,7 @@ async fn a_worker_killed_before_its_commit_leaves_its_uploads_as_orphans() {
     assert_eq!(left.named, one.named, "the dead worker committed nothing: {left}");
     assert!(!left.orphans.is_empty(), "its uploads stay in S3: {left}");
     assert!(left.bytes() > 0, "{left}");
-    assert_eq!(left.stored, left.named + left.orphans.len(), "{left}");
+    assert_eq!((left.freed, left.stored), (one.freed, left.named + left.freed + left.orphans.len()), "{left}");
 
     // The batch goes again under its token and lands once. The first attempt's uploads stay: housekeeping
     // removes what the disk freed, and nothing ever named these.
@@ -106,7 +108,10 @@ async fn a_merge_killed_before_its_commit_leaves_its_part_as_orphans() {
     let definition = catalog.table(&events()).await.unwrap().unwrap();
     assert_eq!(catalog.part_files(&definition, temporary[0]).await.unwrap(), ["by_kind.proj"]);
     let left = check::orphans(&fixture.tenant, &fixture.key).await.unwrap();
-    assert_eq!(left.named, before.named, "{left}");
+    match fixture.tenant.small_files {
+        SmallFiles::InodeDb => assert_eq!(left.named, before.named, "{left}"),
+        SmallFiles::Bucket => assert!(left.named > before.named, "the temporary directory's files have blobs of their own: {left}"),
+    }
     assert!(!left.orphans.is_empty(), "the merged part's blobs: {left}");
 
     // Housekeeping removes the directory once it is old enough. The blobs stay.

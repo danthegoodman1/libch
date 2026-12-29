@@ -6,7 +6,7 @@ use libch::inodedb::Client;
 use libch::stock::StockEnv;
 use libch::tenant::store_url;
 use libch::worker::{Sandbox, WorkerCommand};
-use libch::{Error, S3Location};
+use libch::{Error, S3Credentials, S3Location, SmallFiles, UrlStyle};
 
 /// The environment libch's tests run in. Every field has a default that matches `scripts/dev-up`,
 /// `scripts/fork-setup` and a BigHouse checkout beside this repository; an environment variable overrides each.
@@ -29,10 +29,16 @@ pub struct Stack {
     pub s3_endpoint: String,
     /// `LIBCH_S3_BUCKET`, default `libch`.
     pub s3_bucket: String,
-    /// `LIBCH_S3_ACCESS_KEY`, default `libch`.
-    pub s3_access_key: String,
-    /// `LIBCH_S3_SECRET_KEY`, default `libch`.
-    pub s3_secret_key: String,
+    /// `LIBCH_S3_ACCESS_KEY` and `LIBCH_S3_SECRET_KEY`, default `libch` both, and `LIBCH_S3_SESSION_TOKEN` for
+    /// temporary ones.
+    pub s3_credentials: S3Credentials,
+    /// `LIBCH_S3_REGION`, default `us-east-1`.
+    pub s3_region: String,
+    /// Virtual-hosted when `LIBCH_S3_VIRTUAL_HOSTED` is set.
+    pub s3_url_style: UrlStyle,
+    /// Where tenants keep small files. `LIBCH_BUCKET_ONLY` puts every file in the bucket, so the whole suite
+    /// shows what operations do on such a tenant.
+    pub small_files: SmallFiles,
     /// Where servers keep their directories. `LIBCH_WORK_DIR`, default `libch-work` in the system's temporary
     /// directory.
     pub work_dir: PathBuf,
@@ -42,10 +48,24 @@ pub struct Stack {
     pub forking: bool,
 }
 
+/// The certificates this process trusts in place of the system's, as for `scripts/strict-s3-up`.
+fn certificates() -> Option<String> {
+    std::env::var("SSL_CERT_FILE").ok()
+}
+
+/// Has a worker, which starts with an empty environment, trust what this process trusts.
+fn trusting(command: WorkerCommand) -> WorkerCommand {
+    match certificates() {
+        Some(file) => command.env("SSL_CERT_FILE", file),
+        None => command,
+    }
+}
+
 impl Stack {
     pub fn from_env() -> Stack {
         let root = Stack::repo_root();
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let switch = |name: &str| var(name).is_some_and(|value| value != "0");
         let bighouse_dir = var("BIGHOUSE_DIR").map(PathBuf::from).unwrap_or_else(|| root.join("../BigHouse"));
         let dev_dir = var("LIBCH_DEV_DIR").map(PathBuf::from).unwrap_or_else(|| root.join(".dev"));
         let clickhouse = var("LIBCH_CLICKHOUSE").map(PathBuf::from);
@@ -57,11 +77,17 @@ impl Stack {
             admin_key_file: var("LIBCH_INODEDB_ADMIN_KEY_FILE").map(PathBuf::from).unwrap_or_else(|| dev_dir.join("inodedb/admin.key")),
             s3_endpoint: var("LIBCH_S3_ENDPOINT").unwrap_or_else(|| "http://127.0.0.1:11211".into()),
             s3_bucket: var("LIBCH_S3_BUCKET").unwrap_or_else(|| "libch".into()),
-            s3_access_key: var("LIBCH_S3_ACCESS_KEY").unwrap_or_else(|| "libch".into()),
-            s3_secret_key: var("LIBCH_S3_SECRET_KEY").unwrap_or_else(|| "libch".into()),
+            s3_credentials: S3Credentials {
+                access_key: var("LIBCH_S3_ACCESS_KEY").unwrap_or_else(|| "libch".into()),
+                secret_key: var("LIBCH_S3_SECRET_KEY").unwrap_or_else(|| "libch".into()),
+                session_token: var("LIBCH_S3_SESSION_TOKEN"),
+            },
+            s3_region: var("LIBCH_S3_REGION").unwrap_or_else(|| "us-east-1".into()),
+            s3_url_style: if switch("LIBCH_S3_VIRTUAL_HOSTED") { UrlStyle::VirtualHosted } else { UrlStyle::Path },
+            small_files: if switch("LIBCH_BUCKET_ONLY") { SmallFiles::Bucket } else { SmallFiles::InodeDb },
             work_dir: var("LIBCH_WORK_DIR").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("libch-work")),
-            sandbox: var("LIBCH_SANDBOX").is_some_and(|value| value != "0"),
-            forking: var("LIBCH_FORK").is_some_and(|value| value != "0"),
+            sandbox: switch("LIBCH_SANDBOX"),
+            forking: switch("LIBCH_FORK"),
         }
     }
 
@@ -81,18 +107,20 @@ impl Stack {
     /// in children it forks.
     pub fn worker_command(&self) -> WorkerCommand {
         let command = WorkerCommand::clickhouse(&self.clickhouse).scratch(self.work_dir.join("workers"));
-        let command = if self.forking { command.forking() } else { command };
+        let command = trusting(if self.forking { command.forking() } else { command });
         if self.sandbox { command.sandboxed(self.sandbox()) } else { command }
     }
 
     /// The worker in its sandbox, whatever `LIBCH_SANDBOX` says.
     pub fn sandboxed_worker_command(&self) -> WorkerCommand {
-        WorkerCommand::clickhouse(&self.clickhouse).scratch(self.work_dir.join("workers")).sandboxed(self.sandbox())
+        trusting(WorkerCommand::clickhouse(&self.clickhouse).scratch(self.work_dir.join("workers"))).sandboxed(self.sandbox())
     }
 
     /// A sandbox that reaches the stack's InodeDB store and S3 service.
     pub fn sandbox(&self) -> Sandbox {
-        Sandbox::reaching(&self.inodedb_endpoint, &self.s3_endpoint).expect("the stack's endpoints name their ports")
+        let mut sandbox = Sandbox::reaching(&self.inodedb_endpoint, &self.s3_endpoint).expect("the stack's endpoints name their ports");
+        sandbox.read_paths.extend(certificates().map(PathBuf::from));
+        sandbox
     }
 
     /// The S3 location of a disk whose keys start with `prefix`.
@@ -101,9 +129,9 @@ impl Stack {
             endpoint: self.s3_endpoint.clone(),
             bucket: self.s3_bucket.clone(),
             prefix: prefix.to_string(),
-            region: "us-east-1".into(),
-            access_key: self.s3_access_key.clone(),
-            secret_key: self.s3_secret_key.clone(),
+            region: self.s3_region.clone(),
+            url_style: self.s3_url_style,
+            credentials: self.s3_credentials.clone(),
         }
     }
 

@@ -5,7 +5,7 @@ use bytes::Bytes;
 use libch::stock::{StockWriter, StockWriterOptions};
 use libch::worker::{OpWriter, Usage};
 use libch::writer::{Insert, Inserted, MergeCandidate, TableName};
-use libch::{Error, Outcome, PartInfo, Writer, check};
+use libch::{Error, Outcome, PartInfo, SmallFiles, Writer, check};
 use libch_testkit::ops::fail_point;
 use libch_testkit::schema::{Batch, EVENTS_SCHEMA, batch, daily, events};
 use libch_testkit::{Reader, TenantFixture, stack};
@@ -109,7 +109,10 @@ async fn an_insert_costs_the_same_whatever_the_parts() {
     let calls = |usage: &Usage| (usage.inodedb_commits, usage.inodedb_stats, usage.inodedb_reads, usage.inodedb_lists);
     assert_eq!(calls(&few), calls(&many), "an insert reads nothing that grows with the table's parts: {few:?} and {many:?}");
     assert_eq!(many.inodedb_commits, 2, "one commit for the table and one for the view's target");
-    assert_eq!(many.s3_reads + many.s3_writes, 0, "a thousand rows fit in the part's inline files");
+    match stack.small_files {
+        SmallFiles::InodeDb => assert_eq!(many.s3_reads + many.s3_writes, 0, "a thousand rows fit in the part's inline files"),
+        SmallFiles::Bucket => assert_eq!((few.s3_reads, few.s3_writes), (many.s3_reads, many.s3_writes), "nor does its use of the bucket grow"),
+    }
     println!("an insert of 1,000 rows through a projection and a view: {many:?}");
 }
 

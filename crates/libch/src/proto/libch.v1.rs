@@ -30,6 +30,7 @@ pub mod request {
 }
 /// One tenant's disk, and the credentials that reach it.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct Tenant {
     /// The InodeDB store's address, as `127.0.0.1:7170`.
     #[prost(string, tag = "1")]
@@ -37,17 +38,35 @@ pub struct Tenant {
     /// A key with the `write` grant, rooted at the tenant's directory.
     #[prost(string, tag = "2")]
     pub inodedb_key: ::prost::alloc::string::String,
-    #[prost(message, optional, tag = "3")]
-    pub s3: ::core::option::Option<S3>,
+    /// The tenant's bucket, under a name that says what InodeDB may hold beside it. A worker that does not know
+    /// `bucket_only` finds no S3 location in such a request, and refuses it before it writes anything.
+    #[prost(oneof = "tenant::Storage", tags = "3, 4")]
+    pub storage: ::core::option::Option<tenant::Storage>,
+}
+/// Nested message and enum types in `Tenant`.
+pub mod tenant {
+    /// The tenant's bucket, under a name that says what InodeDB may hold beside it. A worker that does not know
+    /// `bucket_only` finds no S3 location in such a request, and refuses it before it writes anything.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[prost(skip_debug)]
+    pub enum Storage {
+        /// Files of up to 16 KiB live in InodeDB, and larger ones in the bucket.
+        #[prost(message, tag = "3")]
+        S3(super::S3),
+        /// Every file's bytes live in the bucket, whatever their size.
+        #[prost(message, tag = "4")]
+        BucketOnly(super::S3),
+    }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct S3 {
     /// The service's URL, as `<http://127.0.0.1:11211`.>
     #[prost(string, tag = "1")]
     pub endpoint: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub bucket: ::prost::alloc::string::String,
-    /// The disk's key prefix inside the bucket, without a leading or trailing slash.
+    /// The disk's key prefix inside the bucket, without a leading or trailing slash. Empty, the disk has the whole bucket.
     #[prost(string, tag = "3")]
     pub prefix: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]
@@ -56,6 +75,11 @@ pub struct S3 {
     pub access_key: ::prost::alloc::string::String,
     #[prost(string, tag = "6")]
     pub secret_key: ::prost::alloc::string::String,
+    /// The token that comes with temporary credentials. Empty for a key that lasts.
+    #[prost(string, tag = "7")]
+    pub session_token: ::prost::alloc::string::String,
+    #[prost(enumeration = "UrlStyle", tag = "8")]
+    pub url_style: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TableName {
@@ -380,6 +404,35 @@ pub struct Shared {
     /// replaces an exclusive owner and stays when the disk was shared already.
     #[prost(uint64, tag = "1")]
     pub owner_version: u64,
+}
+/// Where a request's URL names the bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum UrlStyle {
+    /// In its path: `host/bucket/key`.
+    Path = 0,
+    /// In its host: `bucket.host/key`.
+    VirtualHosted = 1,
+}
+impl UrlStyle {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Path => "PATH",
+            Self::VirtualHosted => "VIRTUAL_HOSTED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PATH" => Some(Self::Path),
+            "VIRTUAL_HOSTED" => Some(Self::VirtualHosted),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

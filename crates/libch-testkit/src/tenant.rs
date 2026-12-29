@@ -10,7 +10,7 @@ use libch::s3::S3Client;
 use libch::stock::Exclusive;
 use libch::tenant::store_url;
 use libch::worker::OpWriter;
-use libch::{Error, Tenant};
+use libch::{Error, SmallFiles, Tenant};
 
 use crate::Stack;
 
@@ -40,8 +40,13 @@ impl TenantFixture {
         apply(&admin, [Op::mkdir(root.as_bytes()).parents()]).await?;
         let home_key = admin.mint_key(home.as_bytes(), Grant::Write, Duration::ZERO).await?;
         let key = admin.mint_key(root.as_bytes(), Grant::Write, Duration::ZERO).await?;
-        let tenant = Tenant { store: stack.inodedb_endpoint.clone(), root, s3: stack.s3(&home) };
+        let tenant = Tenant { store: stack.inodedb_endpoint.clone(), root, s3: stack.s3(&home), small_files: stack.small_files };
         Ok(TenantFixture { tenant, key, home, home_key, stack: stack.clone(), removed: false })
+    }
+
+    /// A tenant that keeps its small files where the test says, whatever the stack's own choice.
+    pub async fn create_with(stack: &Stack, small_files: SmallFiles) -> Result<TenantFixture, Error> {
+        TenantFixture::create(&Stack { small_files, ..stack.clone() }).await
     }
 
     /// Mints another key rooted at the tenant's directory.

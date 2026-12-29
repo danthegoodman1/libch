@@ -7,7 +7,7 @@ use bytes::Bytes;
 use libch::catalog::TableKind;
 use libch::worker::{OpWriter, ViewEdge, WorkerCommand};
 use libch::writer::{Budget, Insert, MergeCandidate, PlannedMerge, TableName};
-use libch::{Error, Outcome, PartInfo, S3Location, Tenant, Writer};
+use libch::{Error, Outcome, PartInfo, S3Credentials, S3Location, SmallFiles, Tenant, UrlStyle, Writer};
 
 fn tenant() -> Tenant {
     Tenant {
@@ -18,9 +18,10 @@ fn tenant() -> Tenant {
             bucket: "libch".into(),
             prefix: "tenants/t1".into(),
             region: "us-east-1".into(),
-            access_key: "access".into(),
-            secret_key: "secret".into(),
+            url_style: UrlStyle::Path,
+            credentials: S3Credentials { access_key: "access".into(), secret_key: "secret".into(), session_token: None },
         },
+        small_files: SmallFiles::InodeDb,
     }
 }
 
@@ -47,12 +48,27 @@ async fn a_request_carries_the_tenant_and_the_settings() {
     let described = writer("").with_settings_xml("<merge_tree><old_parts_lifetime>10</old_parts_lifetime></merge_tree>").describe(false).await.unwrap();
     let table = &described.tables[0];
     assert_eq!(table.name, TableName::new("127.0.0.1:7170", "17.key"), "the store and the key");
-    assert_eq!(table.uuid, "http://127.0.0.1:11211|libch|tenants/t1|us-east-1|access|secret", "the S3 location");
+    assert_eq!(table.uuid, "http://127.0.0.1:11211|libch|tenants/t1|us-east-1|access|secret||PATH|inodedb", "the S3 location");
     assert_eq!(table.engine.as_deref(), Some("<merge_tree><old_parts_lifetime>10</old_parts_lifetime></merge_tree>"), "the settings");
     assert_eq!(table.kind, TableKind::Table);
     assert_eq!(table.views, [ViewEdge { view: TableName::new("d", "daily_mv"), target: TableName::new("d", "daily") }]);
     assert!(table.parts.is_empty(), "parts come only when asked for");
     assert_eq!((described.tables[1].kind, described.tables[1].engine.clone()), (TableKind::MaterializedView, None));
+}
+
+#[tokio::test]
+async fn a_request_carries_temporary_credentials_the_url_style_and_where_small_files_go() {
+    let mut tenant = tenant();
+    tenant.small_files = SmallFiles::Bucket;
+    tenant.s3.url_style = UrlStyle::VirtualHosted;
+    tenant.s3.credentials.session_token = Some("token".into());
+    let command = WorkerCommand::new(env!("CARGO_BIN_EXE_libch-fake-worker"));
+    let writer = OpWriter::new(command, &tenant, "17.key").with_deadline(Duration::from_secs(30));
+    let described = writer.describe(false).await.unwrap();
+    assert_eq!(described.tables[0].uuid, "http://127.0.0.1:11211|libch|tenants/t1|us-east-1|access|secret|token|VIRTUAL_HOSTED|bucket");
+
+    let shown = format!("{writer:?}");
+    assert!(!["17.key", "access\"", "\"secret\"", "\"token\""].iter().any(|secret| shown.contains(secret)), "{shown}");
 }
 
 #[tokio::test]

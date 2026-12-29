@@ -20,7 +20,7 @@ pub use fleet::{Blank, Fleet};
 pub use server::{Answer, Server, ServerConfig, StockEnv, Summary, xml_escape};
 pub use writer::{StockWriter, StockWriterOptions};
 
-use crate::Tenant;
+use crate::{SmallFiles, Tenant, UrlStyle};
 
 /// The name every server gives the tenant's disk and its storage policy, as BigHouse does.
 pub const DISK: &str = "bighouse";
@@ -49,6 +49,20 @@ pub fn disk_xml(tenant: &Tenant, key: &str, mode: &DiskMode) -> String {
         }
         DiskMode::ReadOnly => "<readonly>1</readonly>".to_string(),
     };
+    let s3 = &tenant.s3;
+    let optional = |name: &str, value: Option<&str>| value.map(|value| format!("<{name}>{}</{name}>", xml_escape(value))).unwrap_or_default();
+    let region = optional("region", Some(s3.region.as_str()).filter(|region| !region.is_empty()));
+    let session_token = optional("session_token", s3.credentials.token());
+    // Left to itself, ClickHouse tells the style from the host's name, and takes only the names it knows for
+    // virtual-hosted ones.
+    let url_style = match s3.url_style {
+        UrlStyle::Path => "path",
+        UrlStyle::VirtualHosted => "virtual_hosted",
+    };
+    let small_files = match tenant.small_files {
+        SmallFiles::InodeDb => "",
+        SmallFiles::Bucket => "<inodedb_inline_file_max_bytes>0</inodedb_inline_file_max_bytes>",
+    };
     format!(
         "
         <{DISK}>
@@ -56,16 +70,20 @@ pub fn disk_xml(tenant: &Tenant, key: &str, mode: &DiskMode) -> String {
             <object_storage_type>s3</object_storage_type>
             <metadata_type>inodedb</metadata_type>
             <endpoint>{endpoint}</endpoint>
+            <uri_style>{url_style}</uri_style>
+            {region}
             <access_key_id>{access_key}</access_key_id>
             <secret_access_key>{secret_key}</secret_access_key>
+            {session_token}
             <inodedb_endpoint>{store}</inodedb_endpoint>
             <inodedb_key>{key}</inodedb_key>
             <inodedb_read_only>{read_only}</inodedb_read_only>
+            {small_files}
             {mode_xml}
         </{DISK}>",
-        endpoint = xml_escape(&tenant.s3.disk_endpoint()),
-        access_key = xml_escape(&tenant.s3.access_key),
-        secret_key = xml_escape(&tenant.s3.secret_key),
+        endpoint = xml_escape(&s3.disk_endpoint()),
+        access_key = xml_escape(&s3.credentials.access_key),
+        secret_key = xml_escape(&s3.credentials.secret_key),
         store = xml_escape(&tenant.store),
         key = xml_escape(key),
         read_only = u8::from(*mode == DiskMode::ReadOnly),
@@ -101,7 +119,7 @@ pub fn quote_string(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::S3Location;
+    use crate::{S3Credentials, S3Location};
 
     fn tenant() -> Tenant {
         Tenant {
@@ -112,9 +130,34 @@ mod tests {
                 bucket: "libch".into(),
                 prefix: "tenants/t1".into(),
                 region: "us-east-1".into(),
-                access_key: "libch".into(),
-                secret_key: "se<cret".into(),
+                url_style: UrlStyle::Path,
+                credentials: S3Credentials { access_key: "libch".into(), secret_key: "se<cret".into(), session_token: None },
             },
+            small_files: SmallFiles::InodeDb,
+        }
+    }
+
+    #[test]
+    fn disk_xml_carries_what_the_tenant_asks_for() {
+        let plain = disk_xml(&tenant(), "1.abc", &DiskMode::ReadOnly);
+        assert!(plain.contains("<uri_style>path</uri_style>") && plain.contains("<region>us-east-1</region>"), "{plain}");
+        assert!(!plain.contains("session_token") && !plain.contains("inodedb_inline_file_max_bytes"), "{plain}");
+
+        let mut tenant = tenant();
+        tenant.small_files = SmallFiles::Bucket;
+        tenant.s3 = S3Location { endpoint: "https://t3.storage.dev".into(), region: String::new(), url_style: UrlStyle::VirtualHosted, ..tenant.s3 };
+        tenant.s3.credentials.session_token = Some("to<ken".into());
+        for mode in [DiskMode::Exclusive, DiskMode::Shared { claim_ttl: None }, DiskMode::ReadOnly] {
+            let xml = disk_xml(&tenant, "1.abc", &mode);
+            for expected in [
+                "<endpoint>https://libch.t3.storage.dev/tenants/t1/</endpoint>",
+                "<uri_style>virtual_hosted</uri_style>",
+                "<session_token>to&lt;ken</session_token>",
+                "<inodedb_inline_file_max_bytes>0</inodedb_inline_file_max_bytes>",
+            ] {
+                assert!(xml.contains(expected), "{expected} in {xml}");
+            }
+            assert!(!xml.contains("<region>"), "an empty region is ClickHouse's to choose: {xml}");
         }
     }
 

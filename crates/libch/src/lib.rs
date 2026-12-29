@@ -26,7 +26,7 @@
 //! use libch::pool::{Pool, PoolOptions};
 //! use libch::worker::WorkerCommand;
 //! use libch::writer::{Budget, Insert, TableName};
-//! use libch::{Outcome, S3Location, Tenant, Writer};
+//! use libch::{Outcome, S3Credentials, S3Location, SmallFiles, Tenant, UrlStyle, Writer};
 //!
 //! # async fn recipe(admin: libch::inodedb::Client) -> Result<(), libch::Error> {
 //! let pool = Pool::new(WorkerCommand::clickhouse("/usr/bin/clickhouse"), PoolOptions { waiting: 8, concurrency: 16 })?;
@@ -39,9 +39,10 @@
 //!         bucket: "analytics".into(),
 //!         prefix: "tenants/acme".into(),
 //!         region: "us-east-1".into(),
-//!         access_key: "…".into(),
-//!         secret_key: "…".into(),
+//!         url_style: UrlStyle::Path,
+//!         credentials: S3Credentials { access_key: "…".into(), secret_key: "…".into(), session_token: None },
 //!     },
+//!     small_files: SmallFiles::InodeDb,
 //! };
 //! let writer = pool.writer(&tenant, keys.key(&tenant).await?);
 //! let events = TableName::new("d", "events");
@@ -78,6 +79,7 @@ pub mod pool;
 #[doc(hidden)]
 pub mod proto;
 pub mod s3;
+mod sigv4;
 pub mod stock;
 pub mod tenant;
 pub mod worker;
@@ -85,7 +87,7 @@ pub mod writer;
 
 pub use error::Error;
 pub use part::PartInfo;
-pub use tenant::{S3Location, Tenant, TenantKey};
+pub use tenant::{S3Credentials, S3Location, SmallFiles, Tenant, TenantKey, UrlStyle};
 pub use writer::{Outcome, Writer};
 
 pub use inodedb;

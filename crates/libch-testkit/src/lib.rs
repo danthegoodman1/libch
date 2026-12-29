@@ -1,5 +1,6 @@
 //! What libch's tests, benchmarks and demo share: where the dev stack and the BigHouse checkout are, a tenant
-//! that cleans up after itself, measurements of ClickHouse processes, and a proxy that fails calls to the store.
+//! that cleans up after itself, measurements of ClickHouse processes, and proxies that fail calls to the store and
+//! to S3.
 
 pub mod conformance;
 pub mod differential;
@@ -8,6 +9,7 @@ pub mod measure;
 pub mod ops;
 pub mod preflight;
 mod reader;
+pub mod refusing;
 pub mod schema;
 pub mod soak;
 mod stack;
