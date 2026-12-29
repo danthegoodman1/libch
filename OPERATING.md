@@ -7,13 +7,13 @@ What a service built on libch runs, what each call can answer, and what stays wi
 | Part | What it is | Who runs it |
 | --- | --- | --- |
 | An InodeDB store | The file tree of every tenant's disk, and the coordination files writers share. | You. |
-| An S3 bucket, shared or one for each tenant | The blobs of every file too large for InodeDB, or of every file, under a prefix for each tenant. | You. |
+| An S3 bucket, shared or one for each tenant | The blobs of every file too large for InodeDB, or of every file, under a prefix for each tenant, which a bucket of its own can do without. | You. |
 | The fork's `clickhouse` binary | The worker (`clickhouse libch-worker`) and the stock server, in one program. | libch starts both. |
 | A pool of workers | Processes that each serve one operation on one tenant. | `libch::pool::Pool`. |
 | A stock exclusive writer | A ClickHouse server that owns a tenant's disk while it runs DDL or a mutation. | `libch::stock::Exclusive`, when you call it. |
 | Read-only servers | ClickHouse servers that attach a tenant under a read key and answer queries. | `libch::stock::Fleet`, or BigHouse's fleets. |
 
-A tenant is a directory in a store and a prefix in a bucket (`libch::Tenant`). Nothing runs for a tenant between operations.
+A tenant is a directory in a store and a prefix in a bucket, or a whole bucket (`libch::Tenant`). Nothing runs for a tenant between operations.
 
 ## Keys
 
@@ -39,7 +39,7 @@ What `Bucket` changes:
 
 - Each file of a part is a request. An insert of 1,000 rows into a table of three columns writes 11 objects and reads 3; through a projection and a view it writes 34 and reads 5. Neither grows with the table's parts. Gather rows into larger batches.
 - A server that attaches the tenant reads some 8 small files for each active part, and 18 where the table has a projection. It loads parts side by side: with 20 ms to S3 and back, 11 parts attached in 0.3 s, and in 0.5 s with a projection and a view.
-- A worker's `plan` reads the same files for every active part of its table, and a `merge` for each source, one part after another: with 20 ms to S3 and back, 0.2 s a part, and 0.45 s with a projection. A plan over 1,000 parts then takes minutes, so compact before parts gather, and run workers near the bucket.
+- A worker's `plan` reads the same files for every active part of its table, 16 parts at once: with 20 ms to S3 and back, 100 parts took 1.6 s, and 3.2 s with a projection. A `merge` reads them for its sources and then reads the sources' rows one part after another: 10 parts took 1.8 s, and 99 parts with a projection 22 s. Compact before parts gather, and run workers near the bucket.
 - Reading a table's definition needs S3, so every `Catalog` method that takes or returns a table by its name needs `Catalog::connect` and the tenant's credentials. A scheduler without them calls `Catalog::crowded_partitions`.
 - A small insert that dies before its commit leaves its blobs behind, as a large one does (section What kills leave behind).
 

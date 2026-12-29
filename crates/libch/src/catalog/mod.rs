@@ -448,7 +448,7 @@ impl Catalog {
             uuids.extend(try_join_all(chunk.iter().map(|prefix| async move { self.names(&format!("tree/store/{prefix}"), Kind::Dir).await })).await?);
         }
         // A dropped table's definition is `{database}.{table}.{uuid}.sql`.
-        let live = |uuid: &String| !dropped.iter().any(|file| file.strip_suffix(".sql").is_some_and(|name| name.ends_with(uuid.as_str())));
+        let live = |uuid: &String| uuid.is_ascii() && !dropped.iter().any(|file| file.strip_suffix(".sql").is_some_and(|name| name.ends_with(uuid.as_str())));
         let uuids: Vec<String> = uuids.into_iter().flatten().filter(live).collect();
 
         let mut crowded = Vec::new();

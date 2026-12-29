@@ -15,7 +15,8 @@ pub struct S3Location {
     /// The service's URL without the bucket, as `http://127.0.0.1:11211` or `https://t3.storage.dev`.
     pub endpoint: String,
     pub bucket: String,
-    /// The disk's key prefix inside the bucket, without a leading or trailing slash.
+    /// The disk's key prefix inside the bucket, without a leading or trailing slash, in letters, digits and `-_.~/`,
+    /// which a URL carries as they are. Empty, the disk has the whole bucket.
     pub prefix: String,
     /// The bucket's region, which is `auto` on Tigris. An empty one signs for `us-east-1`.
     pub region: String,
@@ -59,18 +60,19 @@ impl S3Location {
     /// The endpoint a ClickHouse disk takes: the service, the bucket and the prefix, ending in a slash.
     pub fn disk_endpoint(&self) -> String {
         let service = self.endpoint.trim_end_matches('/');
-        match self.url_style {
-            UrlStyle::Path => format!("{service}/{}/{}/", self.bucket, self.prefix),
+        let bucket = match self.url_style {
+            UrlStyle::Path => format!("{service}/{}", self.bucket),
             UrlStyle::VirtualHosted => {
                 let (scheme, host) = service.split_at(service.find("://").map_or(0, |at| at + "://".len()));
-                format!("{scheme}{}.{host}/{}/", self.bucket, self.prefix)
+                format!("{scheme}{}.{host}", self.bucket)
             }
-        }
+        };
+        format!("{bucket}/{}", self.key_prefix())
     }
 
     /// What every blob key of the disk starts with.
     pub fn key_prefix(&self) -> String {
-        format!("{}/", self.prefix)
+        if self.prefix.is_empty() { String::new() } else { format!("{}/", self.prefix) }
     }
 }
 
@@ -202,12 +204,17 @@ mod tests {
         assert_eq!(s3.disk_endpoint(), "http://127.0.0.1:11211/libch/tenants/t1/");
         assert_eq!(s3.key_prefix(), "tenants/t1/");
 
-        let hosted = S3Location { url_style: UrlStyle::VirtualHosted, ..s3 };
+        let hosted = S3Location { url_style: UrlStyle::VirtualHosted, ..s3.clone() };
         assert_eq!(hosted.disk_endpoint(), "http://libch.127.0.0.1:11211/tenants/t1/");
         for endpoint in ["https://t3.storage.dev", "https://t3.storage.dev/"] {
             assert_eq!(S3Location { endpoint: endpoint.into(), ..hosted.clone() }.disk_endpoint(), "https://libch.t3.storage.dev/tenants/t1/");
         }
         assert_eq!(hosted.key_prefix(), "tenants/t1/", "a blob's key is the same however its bucket is named");
+
+        let whole = |s3: &S3Location| S3Location { prefix: String::new(), ..s3.clone() };
+        assert_eq!(whole(&s3).disk_endpoint(), "http://127.0.0.1:11211/libch/");
+        assert_eq!(whole(&hosted).disk_endpoint(), "http://libch.127.0.0.1:11211/");
+        assert_eq!(whole(&s3).key_prefix(), "");
     }
 
     #[test]

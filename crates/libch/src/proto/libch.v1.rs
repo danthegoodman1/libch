@@ -66,7 +66,7 @@ pub struct S3 {
     pub endpoint: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub bucket: ::prost::alloc::string::String,
-    /// The disk's key prefix inside the bucket, without a leading or trailing slash.
+    /// The disk's key prefix inside the bucket, without a leading or trailing slash. Empty, the disk has the whole bucket.
     #[prost(string, tag = "3")]
     pub prefix: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]

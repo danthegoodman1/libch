@@ -10,7 +10,8 @@ use bytes::Bytes;
 use libch::catalog::{Catalog, CrowdedPartitions, PartitionParts};
 use libch::check::{self, Violation};
 use libch::inodedb::{Client, Grant, Kind, List, Op};
-use libch::stock::{Exclusive, StockWriter, StockWriterOptions};
+use libch::s3::S3Client;
+use libch::stock::{Blank, Exclusive, Fleet, StockWriter, StockWriterOptions};
 use libch::worker::OpWriter;
 use libch::writer::{Budget, Insert, TableName};
 use libch::{SmallFiles, Writer};
@@ -262,4 +263,37 @@ async fn the_catalog_reads_a_bucket_only_tenant() {
         }
     }
     assert!(store_alone.crowded_partitions(5).await.unwrap().is_empty(), "the merged parts' sources are covered");
+}
+
+/// A tenant with a bucket of its own can do without a prefix.
+#[tokio::test]
+async fn a_tenant_without_a_prefix_has_the_whole_bucket() {
+    let stack = stack().await;
+    let fixture = TenantFixture::create_with(stack, SmallFiles::Bucket).await.unwrap();
+    // The fixture keeps its prefix, because it ends by deleting every object under it, and this bucket holds other
+    // tests' tenants. The drop below removes this tenant's tables, and leaves four small definitions of ClickHouse's
+    // own databases.
+    let mut tenant = fixture.tenant.clone();
+    tenant.s3.prefix.clear();
+    Exclusive::run(&stack.stock_env(), &tenant, &fixture.key, &SCHEMA).await.unwrap();
+    let writer = OpWriter::new(stack.worker_command(), &tenant, &fixture.key);
+    writer.share().await.unwrap();
+    for index in 0..6 {
+        insert(&writer, index).await;
+    }
+    let planned = writer.plan(&notes(), &Budget::default()).await.unwrap();
+    assert!(writer.merge(&notes(), &planned[0].candidate).await.unwrap().is_committed());
+
+    let catalog = Catalog::connect(&tenant, &fixture.key).await.unwrap();
+    let table = catalog.table(&notes()).await.unwrap().unwrap();
+    assert_eq!(catalog.rows(&table).await.unwrap(), 60);
+    let report = check::tenant(&tenant, &fixture.key).await.unwrap();
+    assert!(report.is_clean() && report.files > 0, "{report}");
+    assert!(S3Client::new(&tenant.s3).unwrap().list(&fixture.tenant.s3.key_prefix()).await.unwrap().is_empty(), "nothing went under a prefix");
+
+    let read_key = fixture.mint(Grant::Read, Duration::from_secs(600)).await.unwrap();
+    let fleet = Fleet::assign(vec![Blank::boot(&stack.stock_env()).await.unwrap()], &tenant, &read_key).await.unwrap();
+    assert_eq!(fleet.query("SELECT count() FROM d.notes").await.unwrap().trim(), "60");
+    fleet.stop().await.unwrap();
+    Exclusive::run(&stack.stock_env(), &tenant, &fixture.key, &["DROP DATABASE d SYNC"]).await.unwrap();
 }
