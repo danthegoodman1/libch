@@ -16,6 +16,7 @@ all-features = true
 [dependencies]
 bytes.workspace = true
 futures-util.workspace = true
+hmac.workspace = true
 inodedb.workspace = true
 libc.workspace = true
 metrics = { workspace = true, optional = true }
@@ -25,7 +26,9 @@ reqwest.workspace = true
 rusty-s3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio.workspace = true
 tonic.workspace = true
 url.workspace = true

@@ -10,7 +10,7 @@ use futures_util::future::join_all;
 use libch::pool::{Pool, PoolOptions};
 use libch::worker::{OpWriter, WorkerCommand};
 use libch::writer::{Insert, TableName};
-use libch::{Error, PartInfo, S3Location, Tenant, Writer};
+use libch::{Error, PartInfo, S3Credentials, S3Location, SmallFiles, Tenant, UrlStyle, Writer};
 
 fn tenant(id: usize) -> Tenant {
     Tenant {
@@ -21,9 +21,10 @@ fn tenant(id: usize) -> Tenant {
             bucket: "libch".into(),
             prefix: format!("tenants/t{id}"),
             region: "us-east-1".into(),
-            access_key: "access".into(),
-            secret_key: "secret".into(),
+            url_style: UrlStyle::Path,
+            credentials: S3Credentials { access_key: "access".into(), secret_key: "secret".into(), session_token: None },
         },
+        small_files: SmallFiles::InodeDb,
     }
 }
 

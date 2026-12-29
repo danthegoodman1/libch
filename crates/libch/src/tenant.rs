@@ -9,37 +9,63 @@ use inodedb::{Client, Grant};
 
 use crate::Error;
 
-/// The S3 prefix that holds a disk's blobs, and the credentials that reach it. Its `Debug` output hides the
-/// secret key.
-#[derive(Clone, PartialEq, Eq)]
+/// The S3 prefix that holds a disk's blobs, and the credentials that reach it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct S3Location {
-    /// The service's URL, as `http://127.0.0.1:11211`.
+    /// The service's URL without the bucket, as `http://127.0.0.1:11211` or `https://t3.storage.dev`.
     pub endpoint: String,
     pub bucket: String,
     /// The disk's key prefix inside the bucket, without a leading or trailing slash.
     pub prefix: String,
+    /// The bucket's region, which is `auto` on Tigris. An empty one signs for `us-east-1`.
     pub region: String,
-    pub access_key: String,
-    pub secret_key: String,
+    pub url_style: UrlStyle,
+    pub credentials: S3Credentials,
 }
 
-impl fmt::Debug for S3Location {
+/// Where a request's URL names the bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UrlStyle {
+    /// In its path, as `http://127.0.0.1:11211/bucket/key`.
+    Path,
+    /// In its host, as `https://bucket.t3.storage.dev/key`. The endpoint then names a domain, and the bucket's name
+    /// is one DNS label: lowercase letters, digits and hyphens.
+    VirtualHosted,
+}
+
+/// What signs a request to S3. Its `Debug` output shows none of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct S3Credentials {
+    pub access_key: String,
+    pub secret_key: String,
+    /// The token that comes with temporary credentials. Nothing renews them, so they outlast the operation or
+    /// the server that holds them. An empty token is none.
+    pub session_token: Option<String>,
+}
+
+impl S3Credentials {
+    pub(crate) fn token(&self) -> Option<&str> {
+        self.session_token.as_deref().filter(|token| !token.is_empty())
+    }
+}
+
+impl fmt::Debug for S3Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("S3Location")
-            .field("endpoint", &self.endpoint)
-            .field("bucket", &self.bucket)
-            .field("prefix", &self.prefix)
-            .field("region", &self.region)
-            .field("access_key", &self.access_key)
-            .field("secret_key", &"…")
-            .finish()
+        f.write_str(if self.token().is_some() { "S3Credentials(…, with a session token)" } else { "S3Credentials(…)" })
     }
 }
 
 impl S3Location {
     /// The endpoint a ClickHouse disk takes: the service, the bucket and the prefix, ending in a slash.
     pub fn disk_endpoint(&self) -> String {
-        format!("{}/{}/{}/", self.endpoint.trim_end_matches('/'), self.bucket, self.prefix)
+        let service = self.endpoint.trim_end_matches('/');
+        match self.url_style {
+            UrlStyle::Path => format!("{service}/{}/{}/", self.bucket, self.prefix),
+            UrlStyle::VirtualHosted => {
+                let (scheme, host) = service.split_at(service.find("://").map_or(0, |at| at + "://".len()));
+                format!("{scheme}{}.{host}/{}/", self.bucket, self.prefix)
+            }
+        }
     }
 
     /// What every blob key of the disk starts with.
@@ -58,6 +84,21 @@ pub struct Tenant {
     /// The tenant's directory in the store, as a key rooted above it names it.
     pub root: String,
     pub s3: S3Location,
+    pub small_files: SmallFiles,
+}
+
+/// Where a tenant's writers put a file of up to 16 KiB. Larger files are always in the bucket.
+///
+/// The choice governs what is written from now on, so give every writer of a tenant the same one, from the
+/// tenant's first write. A tenant that changes to [`SmallFiles::Bucket`] later keeps each file InodeDB already
+/// holds until something rewrites it; [`check::inline_files`](crate::check::inline_files) lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmallFiles {
+    /// In InodeDB. A small insert then makes few requests to S3 or none.
+    InodeDb,
+    /// In the bucket, so InodeDB holds none of the tenant's table contents or definitions: only names, sizes,
+    /// times, blob keys and the coordination files. Each file of a part costs a request to S3.
+    Bucket,
 }
 
 impl Tenant {
@@ -155,11 +196,18 @@ mod tests {
             bucket: "libch".into(),
             prefix: "tenants/t1".into(),
             region: "us-east-1".into(),
-            access_key: "a".into(),
-            secret_key: "s".into(),
+            url_style: UrlStyle::Path,
+            credentials: S3Credentials { access_key: "a".into(), secret_key: "s".into(), session_token: None },
         };
         assert_eq!(s3.disk_endpoint(), "http://127.0.0.1:11211/libch/tenants/t1/");
         assert_eq!(s3.key_prefix(), "tenants/t1/");
+
+        let hosted = S3Location { url_style: UrlStyle::VirtualHosted, ..s3 };
+        assert_eq!(hosted.disk_endpoint(), "http://libch.127.0.0.1:11211/tenants/t1/");
+        for endpoint in ["https://t3.storage.dev", "https://t3.storage.dev/"] {
+            assert_eq!(S3Location { endpoint: endpoint.into(), ..hosted.clone() }.disk_endpoint(), "https://libch.t3.storage.dev/tenants/t1/");
+        }
+        assert_eq!(hosted.key_prefix(), "tenants/t1/", "a blob's key is the same however its bucket is named");
     }
 
     #[test]
@@ -176,11 +224,12 @@ mod tests {
             bucket: "libch".into(),
             prefix: "tenants/t1".into(),
             region: "us-east-1".into(),
-            access_key: "access".into(),
-            secret_key: "hunter2".into(),
+            url_style: UrlStyle::Path,
+            credentials: S3Credentials { access_key: "AKID".into(), secret_key: "hunter2".into(), session_token: Some("hunter3".into()) },
         };
-        let shown = format!("{s3:?}");
-        assert!(shown.contains("tenants/t1") && !shown.contains("hunter2"), "{shown}");
+        let shown = format!("{:#?}", Tenant { store: "127.0.0.1:7170".into(), root: "tenants/t1".into(), s3, small_files: SmallFiles::Bucket });
+        assert!(shown.contains("tenants/t1") && shown.contains("with a session token"), "{shown}");
+        assert!(!["AKID", "hunter2", "hunter3"].iter().any(|secret| shown.contains(secret)), "{shown}");
     }
 
     #[test]

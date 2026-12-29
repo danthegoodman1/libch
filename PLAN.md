@@ -21,6 +21,7 @@ Outside this plan: the product's control plane (events API, durable buffer, tena
 | `proto/libch.proto`, `crates/libch/src/proto.rs` | The worker's request and response messages, shared with the fork, and `libch::proto`: the code generated from them and the frames that carry them. |
 | `demo/` | `libch-demo`: tenant setup, the load generator and batcher, the ingest and compaction loops, the checks, the fleet query step and the report. `demo/README.md` holds the recipe in steps. |
 | `scripts/dev-up`, `scripts/dev-down` | libch's own dev stack: InodeDB on port 7170 and s3proxy on port 11211, beside BigHouse's on other ports. |
+| `scripts/strict-s3-up` | An S3 service that takes temporary credentials and virtual-hosted URLs alone, beside a path-style way in under a lasting key. |
 | `scripts/soak`, `scripts/mutants` | The differential soak, and the planted bugs the tests must catch. |
 | `OPERATING.md` | What a service around libch runs and decides: keys, the pool, outcomes, compaction, limits, the sandbox. |
 | `scripts/fork-setup`, `scripts/fork-build`, `fork/` | The worker's branch of the fork: `fork/ClickHouse` is a git worktree of the BigHouse checkout's fork on the branch `libch-worker`, and `fork/build` its build. Tests run the binary there, as stock server and as worker. |
@@ -52,7 +53,7 @@ The InodeDB client comes from crates.io. The preflight compares `inodedb.rev` wi
 - **Invariant checker.** `libch::check` reads a tenant from InodeDB alone: active parts of a partition never intersect, block numbers are unique and at or below the counter, every claim and token belongs to a table, and every blob a record names exists in S3. A fresh stock exclusive writer then loads the disk and `CHECK TABLE` passes.
 - **Hazards.** Each hazard has a scenario that passes, and that fails once more with its protection switched off through a failpoint, as BigHouse's `tests/shared.py` does. A worker enables the failpoints its settings name under `fail_points_active`, as a server does.
 - **Crash.** Workers die at named failpoints and under random `SIGKILL`. A worker stays at a pausing failpoint until its deadline kills it, or until the test lets it go. After each kill the checker passes and a retry with the same token leaves each row once.
-- **Modes.** `LIBCH_SANDBOX=1` runs every worker of the suite in the sandbox, and `LIBCH_FORK=1` runs every operation in a child a worker forks. The suite passes each way.
+- **Modes.** `LIBCH_SANDBOX=1` runs every worker of the suite in the sandbox, `LIBCH_FORK=1` runs every operation in a child a worker forks, and `LIBCH_BUCKET_ONLY=1` keeps every tenant's small files in the bucket. The suite passes each way.
 - **Benchmarks.** `benches/` records CPU, wall time, own memory, threads and InodeDB calls per operation in `BENCHMARKS.md`, beside the stock numbers from the same machine and build.
 - **Unit.** Rust tests cover part names, the value format and the protocol. Operation mode is tested from the crate: each response carries the worker's own counts of InodeDB and S3 calls, its CPU, memory and threads, so a test compares what two tenants cost a worker.
 - **Query.** A fleet of stock read-only servers, assigned to a tenant and clustered as parallel replicas the way BigHouse's fleets are, answers on libch-written tenants and matches expected totals.
@@ -74,7 +75,7 @@ The worker's branch, `libch-worker`, holds the fork commit BigHouse pins and add
 | `programs/CMakeLists.txt`, `programs/main.cpp` | Add the `libch-worker` program. | Registration. |
 | `src/Storages/StorageMergeTree.{h,cpp}` | Operation mode: `setOperationMode`, `attachInOperationMode` in place of the constructor's loading, a `startup` that starts nothing, `read` and the totals refusing a table without its parts; `prepareOperationCommits`, which reads the definition's version and validates the block counter before a table's first commit; a record of the parts committed. `mergeNamedParts` loads, claims, merges and commits parts by name. `planMerges` runs the selector without claiming, and under it `sharedWriterCannotMerge` leaves out the parts a mutation is pending for. `startRenewingClaims` is `startup`'s claim task, shared with `mergeNamedParts`. | A worker attaches tables without reading their directories, reports what it wrote, and merges and plans on the caller's schedule. |
 | `src/Storages/MergeTree/MergeTreeSink.cpp` | In operation mode `commitPartOnInodeDB` prepares the table's commits, creates the token directory in the part's batch, and records the committed part. | Inserts from a table that loaded nothing. |
-| `src/Storages/MergeTree/MergeTreeData.{h,cpp}` | `loadNamedParts` loads parts by name and adds them as active, as a refresh adds the parts it lists. | A merge loads its sources alone. |
+| `src/Storages/MergeTree/MergeTreeData.{h,cpp}` | `loadNamedParts` loads parts by name, on the pool a refresh uses, and adds them as active, as a refresh adds the parts it lists. | A merge loads its sources alone. |
 | `src/Disks/DiskObjectStorage/MetadataStorages/InodeDB/InodeDBCoordination.h`, `MetadataStorageFromInodeDB.h` | `ownerVersion`. | A writer tells a counter of its own epoch from an older one. |
 | `src/Disks/DiskObjectStorage/MetadataStorages/InodeDB/InodeDBTableCoordinator.{h,cpp}` | `readCounterOfThisEpoch`, `addDirectories`, a public `ensureDirectories`, `partsHeldByOthers`. | A counter of this epoch, the token directory in a part's batch, the claims directory before a merge's claims, and the claims a plan reads where a server learns of each from a failed claim. |
 | `src/Disks/DiskObjectStorage/MetadataStorages/InodeDB/MetadataStorageFromInodeDB.{h,cpp}` | A shared writer sends no batch for a transaction that only creates directories that exist or removes a path that is absent. | Attaching a tenant costs a shared writer reads alone: 12 commits fewer for two databases. |
@@ -531,3 +532,45 @@ Status ledger:
 | Complete | Work | 10G: `main` behind a ruleset | The ruleset "Protect main" requires a pull request with passing `fmt`, `clippy` and both `test` jobs, and refuses deletion and force-pushes; deploy keys alone may push past it. `bump.yml` pushes its release commit with the deploy key "Release workflow (bump.yml)" (secret `RELEASE_DEPLOY_KEY`), and outside contributors' pull requests run CI only after approval (PR #8, 2026-11-14). The merge of PR #9 released 0.1.2 through it: the deploy key pushed `a726e7d` to `main`, Trusted Publishing published the crate, and the release notes name worker `74e133990` (Auto Release run 43662628113, 2026-11-14). The run for `a726e7d` released nothing. |
 | Complete | Test | Package contents | `cargo package -p libch --list` holds `LICENSE`, `README.md`, `Cargo.lock` and `src/proto/libch.v1.rs` (2026-11-14). |
 | Complete | Gate | 0.1.0 on crates.io, then an automatic release | 0.1.0 is on crates.io (10F). The merge of PR #7 released 0.1.1 through Trusted Publishing on 2026-11-14 (Auto Release run 43621958261: the bump, the tests on x86_64 and arm64, and the publish), and crates.io records it as published from GitHub Actions. |
+
+## Phase 11: Confidential Tenants
+
+Goal:
+A service whose tenants' data is confidential runs libch over one shared InodeDB store: each tenant's file contents stay in its own bucket, and every operation, server and check reaches that bucket with temporary credentials.
+
+Scope:
+- 11A: `SmallFiles`: a tenant says whether a file of up to 16 KiB goes to InodeDB or to the bucket. The request carries `Bucket` as an S3 location of its own, so a worker that does not know the choice refuses the operation.
+- 11B: Temporary credentials: `S3Credentials` holds a session token beside the keys, and libch, its servers and its workers send it. libch signs in headers, and no error, log or `Debug` output shows a credential.
+- 11C: `UrlStyle`: a tenant's bucket is named in the URL's host or in its path. libch's S3 client speaks HTTPS and trusts the system's certificates.
+- 11D: The catalog on such a tenant: definitions and row counts come from S3 where InodeDB does not hold them, and `Catalog::crowded_partitions` finds compaction work from InodeDB alone.
+- 11E: Checks: `check::inline_files` finds the files whose bytes InodeDB holds, and `check::tenant` reports them for a tenant that keeps none there.
+
+Out of scope:
+- Minting credentials, and renewing them during an operation. The caller mints them to outlast the operation.
+- Moving a tenant's existing small files to its bucket. A tenant has the choice from its first write.
+- Encrypting the names InodeDB holds.
+
+Completion gate:
+A search of everything InodeDB holds for a tenant with `SmallFiles::Bucket` finds no file's bytes after every kind of write, whichever writer made it; the tenant is written, compacted and read with temporary credentials against a service that refuses everything else; and the full suite passes with small files in InodeDB, in the bucket, in the sandbox and in forked children.
+
+Testing plan:
+- `libch/tests/bucket_only.rs` on the dev stack: inserts, merges, mutations, DDL, projections, views and housekeeping by workers and stock writers, with a search of the store after each, and the same search on a tenant that does keep files there.
+- `libch/tests/temporary_credentials.rs` against `scripts/strict-s3-up`: the whole cycle, a reader through a path-style cache, refused credentials, and a search of every trace log for the secrets.
+- AWS's published signatures, as unit tests of the signing.
+- The suite with `LIBCH_BUCKET_ONLY=1`.
+
+Status ledger:
+
+| Status | Type | Item | Evidence / Gap |
+| --- | --- | --- | --- |
+| Complete | Work | 11A: `SmallFiles` | `tenant.rs`, `worker.rs`, `stock/server.rs`; `proto/libch.proto` carries `oneof storage { S3 s3; S3 bucket_only; }`. In the fork, `Engine.cpp` sets `inodedb_inline_file_max_bytes` to 0 for a `bucket_only` tenant over whatever the settings say, and refuses the operation should another value remain. A worker at `cb28ee4f9`, which predates the choice, inserts for an `InodeDb` tenant and answers a `Bucket` tenant's insert with `BAD_ARGUMENTS`, having written nothing (`fork/build/confidential/old_worker.log`). |
+| Complete | Work | 11A: Parts load side by side | With every file in S3 a part costs eight reads to load, and eighteen with a projection. BigHouse's Phase 10 loads a refresh's parts on a pool, and `loadNamedParts` loads a plan's and a merge's there. The worker gives the pool 16 threads for a `Bucket` tenant and one for any other, whose plan of 100 parts takes the CPU, threads and store reads it took before (`fork/build/confidential/plan_cost.log`). MEASURED |
+| Complete | Work | 11B: Temporary credentials | `S3Credentials`, `sigv4.rs`, `s3.rs`. Requests are signed in headers, the token among the signed ones. `Debug` hides the three values, a server's directory is its user's alone and goes when the server does, a failed start included. |
+| Complete | Work | 11C: `UrlStyle`, HTTPS | `tenant.rs`, `s3.rs`, `Engine.cpp`. libch's client and the workers trust the system's certificates, or those `SSL_CERT_FILE` names, which the testkit hands to its workers. An empty region signs for `us-east-1`. |
+| Complete | Work | 11D: The catalog | `catalog/mod.rs`. `Catalog::rows` and the definitions read S3 where InodeDB holds a file's blob keys; `Catalog::crowded_partitions` counts each table directory's parts from names alone, by the table's UUID, without S3 or credentials. |
+| Complete | Work | 11E: Checks | `check::inline_files`, `Violation::InlineFile`. `inline_files` reads the free queue too, whose records keep a removed file's bytes until it is cleared. |
+| Complete | Test | Every kind of write leaves the store without contents | `libch/tests/bucket_only.rs`: inserts, merges, mutations, lightweight deletes, `ALTER`s, projections, statistics, a view, partition commands and housekeeping, by workers and stock writers, with a value in the rows that the test looks for in every record the store holds for the tenant. The same search finds it on a tenant that keeps small files in InodeDB. One insert's settings try to turn inlining on, and change nothing. A search of InodeDB's own files on disk agrees: no row text after the bucket-only writes, and 68 lines after one ordinary insert. |
+| Complete | Test | Temporary credentials alone | `libch/tests/temporary_credentials.rs` against RustFS behind a proxy that refuses a path-style request, a request without a session token and a token in a URL. Inserts, merges, housekeeping, a stock writer, a server that reads the bucket and one that reads through a path-style way in pass; with refused credentials each operation fails with S3's code; no log at trace level holds a key or a token. |
+| Complete | Test | AWS's signatures | `sigv4::tests`: two of the published examples, a request with a bare query key and a listing. A session token is among the signed headers, and another token makes another signature. |
+SUITES
+TIGRIS

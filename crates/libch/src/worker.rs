@@ -25,7 +25,7 @@ use crate::catalog::TableKind;
 use crate::observe::{Ended, Failure, Kind, Observer, Report, Work};
 use crate::pool::Pool;
 use crate::writer::{Budget, CommittedPart, Housekept, Insert, Inserted, MergeCandidate, Merged, Outcome, PlannedMerge, Remaining, TableName, Writer};
-use crate::{Error, PartInfo, Tenant, TenantKey};
+use crate::{Error, PartInfo, SmallFiles, Tenant, TenantKey, UrlStyle};
 
 /// How much of a worker's log the crate keeps for an error message.
 const LOG_KEPT: usize = 16 << 10;
@@ -616,17 +616,26 @@ impl OpWriter {
 
     /// Runs one operation in a worker of its own, and returns what became of its request.
     async fn call(&self, operation: pb::request::Operation, data: Option<&Bytes>) -> Run {
+        let s3 = pb::S3 {
+            endpoint: self.tenant.s3.endpoint.clone(),
+            bucket: self.tenant.s3.bucket.clone(),
+            prefix: self.tenant.s3.prefix.clone(),
+            region: self.tenant.s3.region.clone(),
+            access_key: self.tenant.s3.credentials.access_key.clone(),
+            secret_key: self.tenant.s3.credentials.secret_key.clone(),
+            session_token: self.tenant.s3.credentials.token().unwrap_or_default().to_string(),
+            url_style: match self.tenant.s3.url_style {
+                UrlStyle::Path => pb::UrlStyle::Path,
+                UrlStyle::VirtualHosted => pb::UrlStyle::VirtualHosted,
+            } as i32,
+        };
         let request = pb::Request {
             tenant: Some(pb::Tenant {
                 inodedb_endpoint: self.tenant.store.clone(),
                 inodedb_key: self.key.to_string(),
-                s3: Some(pb::S3 {
-                    endpoint: self.tenant.s3.endpoint.clone(),
-                    bucket: self.tenant.s3.bucket.clone(),
-                    prefix: self.tenant.s3.prefix.clone(),
-                    region: self.tenant.s3.region.clone(),
-                    access_key: self.tenant.s3.access_key.clone(),
-                    secret_key: self.tenant.s3.secret_key.clone(),
+                storage: Some(match self.tenant.small_files {
+                    SmallFiles::InodeDb => pb::tenant::Storage::S3(s3),
+                    SmallFiles::Bucket => pb::tenant::Storage::BucketOnly(s3),
                 }),
             }),
             settings_xml: self.settings_document(),

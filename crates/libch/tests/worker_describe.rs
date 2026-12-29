@@ -7,7 +7,7 @@ use libch::catalog::{Catalog, OwnerMode, TableKind};
 use libch::stock::{Exclusive, StockWriter, StockWriterOptions};
 use libch::worker::{Described, DescribedTable, OpWriter, Usage, ViewEdge};
 use libch::writer::{Budget, Insert, TableName};
-use libch::{Error, Outcome, PartInfo, Writer};
+use libch::{Error, Outcome, PartInfo, SmallFiles, Writer};
 use libch_testkit::schema::{EVENTS_SCHEMA, batch, batch_at, daily, events};
 use libch_testkit::{TenantFixture, stack};
 
@@ -115,7 +115,10 @@ async fn attaching_a_tenant_costs_the_same_whatever_its_parts() {
     let (few, many) = (usage_of_a_description(&small).await, usage_of_a_description(&large).await);
     let calls = |usage: &Usage| (usage.inodedb_commits, usage.inodedb_stats, usage.inodedb_reads, usage.inodedb_lists);
     assert_eq!(calls(&few), calls(&many), "a table in operation mode reads nothing under its directory");
-    assert_eq!((few.s3_reads + few.s3_writes, many.s3_reads + many.s3_writes), (0, 0), "an attach reads no blob");
+    match small.tenant.small_files {
+        SmallFiles::InodeDb => assert_eq!((few.s3_reads + few.s3_writes, many.s3_reads + many.s3_writes), (0, 0), "an attach reads no blob"),
+        SmallFiles::Bucket => assert_eq!((few.s3_reads, few.s3_writes, many.s3_writes), (many.s3_reads, 0, 0), "an attach reads the definitions"),
+    }
 
     // The disk is in a shared epoch already, so attaching it commits nothing.
     assert_eq!(many.inodedb_commits, 0, "{many:?}");

@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Starts an S3 service that takes only what a new Tigris bucket takes, for tests with temporary credentials and
+# virtual-hosted URLs. State goes in .dev/strict-s3/.
+#
+# RustFS holds the objects and checks signatures and session tokens. HAProxy stands before it on
+# https://s3.localhost:11443, with a certificate made here, and refuses a request that names its bucket in the
+# path, carries no session token, or carries one in its URL. RustFS itself answers on http://127.0.0.1:11900,
+# where requests go by path under a lasting key, as through a cache.
+#
+# It writes .dev/strict-s3/env, with credentials that last an hour. Source it, and the tests use the service:
+#
+#   scripts/strict-s3-up
+#   . .dev/strict-s3/env
+#   cargo test -p libch --test bucket_only --test s3
+#   cargo test -p libch --test temporary_credentials -- --ignored
+#
+# `scripts/strict-s3-up --down` stops both containers and deletes their state.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+dir=${LIBCH_DEV_DIR:-$root/.dev}/strict-s3
+port=11443
+direct=11900
+bucket=libch-strict
+
+docker rm -f libch-strict-s3 libch-strict-front > /dev/null 2>&1 || true
+rm -rf "$dir"
+[ "${1:-}" = --down ] && exit 0
+mkdir -p "$dir"
+cd "$dir"
+
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=libch test authority" -keyout ca-key.pem -out ca.pem 2> /dev/null
+openssl req -newkey rsa:2048 -nodes -subj "/CN=s3.localhost" -keyout key.pem -out request.pem 2> /dev/null
+openssl x509 -req -in request.pem -CA ca.pem -CAkey ca-key.pem -days 2 -out cert.pem \
+    -extfile <(echo "subjectAltName=DNS:s3.localhost,DNS:*.s3.localhost") 2> /dev/null
+cat cert.pem key.pem > front.pem
+chmod 644 front.pem
+
+cat > haproxy.cfg <<CFG
+global
+    log stdout format raw local0
+defaults
+    mode http
+    log global
+    timeout connect 5s
+    timeout client 60s
+    timeout server 60s
+frontend strict
+    bind :$port ssl crt /front/front.pem
+    http-request capture req.hdr(host) len 80
+    acl hosted hdr(host) -m reg ^[a-z0-9-]+\.s3\.localhost(:[0-9]+)?$
+    acl token_header req.hdr(x-amz-security-token) -m found
+    acl token_url url_param(X-Amz-Security-Token) -m found
+    http-request return status 400 content-type text/xml string "<Error><Code>PathStyleRefused</Code></Error>" if !hosted
+    http-request return status 400 content-type text/xml string "<Error><Code>TokenInUrl</Code></Error>" if token_url
+    http-request return status 403 content-type text/xml string "<Error><Code>NoSessionToken</Code></Error>" if !token_header
+    log-format "%ST %HM %[capture.req.hdr(0)] %HU"
+    default_backend rustfs
+backend rustfs
+    server rustfs 127.0.0.1:9000
+CFG
+
+docker run -d --name libch-strict-s3 -p "127.0.0.1:$port:$port" -p "[::1]:$port:$port" -p "127.0.0.1:$direct:9000" \
+    -e RUSTFS_ACCESS_KEY=lasting -e RUSTFS_SECRET_KEY=lasting-secret -e "RUSTFS_SERVER_DOMAINS=s3.localhost:$port,s3.localhost" \
+    -e RUSTFS_CONSOLE_ENABLE=false "${LIBCH_RUSTFS_IMAGE:-rustfs/rustfs:1.0.7}" /data > /dev/null
+docker run -d --name libch-strict-front --network container:libch-strict-s3 --user 0 -v "$dir:/front:ro" haproxy:3.2-alpine \
+    haproxy -f /front/haproxy.cfg > /dev/null
+
+lasting=(--silent --show-error --fail --user "lasting:lasting-secret" --aws-sigv4)
+for attempt in $(seq 100); do
+    curl "${lasting[@]}" "aws:amz:us-east-1:s3" -X PUT "http://127.0.0.1:$direct/$bucket" > /dev/null 2> last-error && break
+    [ "$attempt" = 100 ] && { cat last-error >&2; docker logs libch-strict-s3 2>&1 | tail -20 >&2; exit 1; }
+    sleep 0.1
+done
+
+answer=$(curl "${lasting[@]}" "aws:amz:us-east-1:sts" "http://127.0.0.1:$direct/" -d "Action=AssumeRole&Version=2011-06-15&DurationSeconds=3600")
+field() { sed -n "s:.*<$1>\(.*\)</$1>.*:\1:p" <<< "$answer"; }
+(
+    umask 077
+    cat > env <<ENV
+export LIBCH_S3_ENDPOINT=https://s3.localhost:$port LIBCH_S3_BUCKET=$bucket LIBCH_S3_VIRTUAL_HOSTED=1
+export LIBCH_S3_ACCESS_KEY='$(field AccessKeyId)'
+export LIBCH_S3_SECRET_KEY='$(field SecretAccessKey)'
+export LIBCH_S3_SESSION_TOKEN='$(field SessionToken)'
+export LIBCH_S3_CACHE_ENDPOINT=http://127.0.0.1:$direct LIBCH_S3_CACHE_ACCESS_KEY=lasting LIBCH_S3_CACHE_SECRET_KEY=lasting-secret
+export SSL_CERT_FILE='$dir/ca.pem'
+ENV
+)
+echo "strict S3: https://s3.localhost:$port, bucket $bucket; its settings are in $dir/env"

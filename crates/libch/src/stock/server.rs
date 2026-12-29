@@ -1,6 +1,8 @@
 //! One ClickHouse server process from the BigHouse fork, with a directory and ports of its own.
 
+use std::fmt;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -23,8 +25,8 @@ pub struct StockEnv {
     pub work_dir: PathBuf,
 }
 
-/// What a server boots with.
-#[derive(Clone, Debug, Default)]
+/// What a server boots with. Its `Debug` output leaves the disks out, which carry the tenant's credentials.
+#[derive(Clone, Default)]
 pub struct ServerConfig {
     /// A name for logs and for the server's directory.
     pub name: String,
@@ -34,6 +36,17 @@ pub struct ServerConfig {
     pub policies_xml: String,
     /// More top-level config, such as `<merge_tree>` and `<database_disk>`.
     pub extra_xml: String,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("name", &self.name)
+            .field("disks_xml", &"…")
+            .field("policies_xml", &self.policies_xml)
+            .field("extra_xml", &self.extra_xml)
+            .finish()
+    }
 }
 
 /// How a statement's result came back.
@@ -57,12 +70,33 @@ pub struct Answer {
 #[derive(Debug)]
 pub struct Server {
     name: String,
-    dir: PathBuf,
+    dir: ServerDir,
     http: PortLease,
     tcp: PortLease,
     child: Option<Child>,
     client: reqwest::Client,
-    keep_dir: bool,
+}
+
+/// A server's directory, removed with its value. It holds the tenant's credentials and what its queries spill, so
+/// this user alone reaches it.
+#[derive(Debug)]
+struct ServerDir(PathBuf);
+
+impl ServerDir {
+    fn make(base: &Path, name: &str) -> Result<ServerDir, Error> {
+        let dir = base.join(format!("{name}-{:08x}", rand::random::<u32>()));
+        fs::create_dir_all(base)?;
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(ServerDir(dir))
+    }
+}
+
+impl Drop for ServerDir {
+    fn drop(&mut self) {
+        if std::env::var_os("LIBCH_KEEP_SERVER_DIRS").is_none() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 }
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -82,19 +116,23 @@ impl Server {
         let _turn = boot_turns().acquire().await.expect("the semaphore stays open");
         let http = ports::lease()?;
         let tcp = ports::lease()?;
-        let dir = env.work_dir.join(format!("{}-{:08x}", config.name, rand::random::<u32>()));
+        // A connection kept open would hold the server's shutdown back until its keep-alive runs out, so each
+        // statement takes a connection of its own.
+        let client = reqwest::Client::builder().pool_max_idle_per_host(0).tls_built_in_root_certs(false).build()?;
+        let server_dir = ServerDir::make(&env.work_dir, &config.name)?;
+        let dir = &server_dir.0;
         for sub in ["data", "tmp", "user_files", "format_schemas", "log", "config.d"] {
             fs::create_dir_all(dir.join(sub))?;
         }
         fs::write(dir.join("users.xml"), USERS_XML)?;
-        fs::write(dir.join("config.xml"), config_xml(&dir, http.port(), tcp.port(), config))?;
+        fs::write(dir.join("config.xml"), config_xml(dir, http.port(), tcp.port(), config))?;
 
         let mut command = Command::new(&env.clickhouse);
         command
             .arg("server")
             .arg("--config-file")
             .arg(dir.join("config.xml"))
-            .current_dir(&dir)
+            .current_dir(dir)
             // The process started is then the server itself, with no watchdog parent in between.
             .env("CLICKHOUSE_WATCHDOG_ENABLE", "0")
             .stdin(Stdio::null())
@@ -104,11 +142,7 @@ impl Server {
             .await
             .map_err(|error| Error::Server { name: config.name.clone(), message: format!("{} did not start: {error}", env.clickhouse.display()) })?;
 
-        // A connection kept open would hold the server's shutdown back until its keep-alive runs out, so each
-        // statement takes a connection of its own.
-        let client = reqwest::Client::builder().pool_max_idle_per_host(0).build()?;
-        let mut server =
-            Server { name: config.name.clone(), dir, http, tcp, child: Some(child), client, keep_dir: std::env::var_os("LIBCH_KEEP_SERVER_DIRS").is_some() };
+        let mut server = Server { name: config.name.clone(), dir: server_dir, http, tcp, child: Some(child), client };
 
         let started = Instant::now();
         loop {
@@ -133,7 +167,7 @@ impl Server {
     }
 
     pub fn dir(&self) -> &Path {
-        &self.dir
+        &self.dir.0
     }
 
     pub fn http_port(&self) -> u16 {
@@ -179,9 +213,9 @@ impl Server {
     /// Writes a file into the server's `config.d` and has the server reload its config.
     pub async fn add_config(&self, file_name: &str, xml: &str) -> Result<(), Error> {
         // The server also rereads `config.d` on its own, so the file appears there whole.
-        let staged = self.dir.join(format!("{file_name}.staged"));
+        let staged = self.dir.0.join(format!("{file_name}.staged"));
         fs::write(&staged, xml)?;
-        fs::rename(&staged, self.dir.join("config.d").join(file_name))?;
+        fs::rename(&staged, self.dir.0.join("config.d").join(file_name))?;
         self.query("SYSTEM RELOAD CONFIG").await?;
         Ok(())
     }
@@ -217,7 +251,7 @@ impl Server {
     pub fn log_tail(&self) -> String {
         let mut logs = String::new();
         for file in ["log/server.err.log", "log/stderr.log"] {
-            if let Ok(text) = fs::read_to_string(self.dir.join(file)) {
+            if let Ok(text) = fs::read_to_string(self.dir.0.join(file)) {
                 logs.push_str(&text);
                 logs.push('\n');
             }
@@ -240,9 +274,6 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.kill();
-        if !self.keep_dir {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
     }
 }
 
@@ -369,6 +400,12 @@ mod tests {
         let header = r#"{"read_rows":"1000","read_bytes":"8000","written_rows":"1000","written_bytes":"12345","total_rows_to_read":"0","result_rows":"1000","result_bytes":"1","elapsed_ns":"5"}"#;
         assert_eq!(parse_summary(header), Summary { read_rows: 1000, written_rows: 1000, written_bytes: 12345, result_rows: 1000 });
         assert_eq!(parse_summary("not json"), Summary::default());
+    }
+
+    #[test]
+    fn debug_output_hides_the_disks() {
+        let shown = format!("{:?}", ServerConfig { name: "blank".into(), disks_xml: "<session_token>hunter2".into(), ..ServerConfig::default() });
+        assert!(shown.contains("blank") && !shown.contains("hunter2"), "{shown}");
     }
 
     #[test]

@@ -29,6 +29,16 @@ async fn objects_round_trip() {
     assert_eq!(listed, [Object { key: key("a/one"), size: 5 }, Object { key: key("a/two"), size: 100_000 }, Object { key: key("b"), size: 0 }]);
     assert_eq!(s3.list(&key("a/")).await.unwrap().len(), 2);
 
+    // A key comes back from a listing as it was written, so what is listed can be deleted.
+    for odd in ["tenant=a b+c&~*/x", "tenant=50%25/x", "tenant=1/ends in a space "] {
+        let odd = key(odd);
+        s3.put(&odd, Bytes::from_static(b"odd")).await.unwrap();
+        assert_eq!(s3.get(&odd).await.unwrap().as_deref(), Some(&b"odd"[..]));
+        assert_eq!(s3.list(&key("tenant=")).await.unwrap(), [Object { key: odd.clone(), size: 3 }]);
+        assert_eq!(s3.delete_prefix(&key("tenant=")).await.unwrap(), 1);
+        assert_eq!(s3.size(&odd).await.unwrap(), None);
+    }
+
     s3.put(&key("a/one"), Bytes::from_static(b"replaced")).await.unwrap();
     assert_eq!(s3.size(&key("a/one")).await.unwrap(), Some(8));
 

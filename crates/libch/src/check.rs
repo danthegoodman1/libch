@@ -32,16 +32,13 @@ use inodedb::{Kind, List, Version};
 
 use crate::catalog::{Catalog, Table, TableParts, is_not_found};
 use crate::disk::{Record, Value, ValueKind};
-use crate::s3::{Object, S3Client};
+use crate::s3::{CONCURRENCY, Object, S3Client};
 use crate::stock::{Exclusive, StockEnv, quote_string};
 use crate::writer::TableName;
-use crate::{Error, Tenant};
+use crate::{Error, SmallFiles, Tenant};
 
 /// The files every part's directory holds.
 const PART_FILES: [&str; 3] = ["checksums.txt", "columns.txt", "count.txt"];
-
-/// How many S3 requests run at once.
-const S3_CONCURRENCY: usize = 32;
 
 /// One way a disk breaks an invariant.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +58,8 @@ pub enum Violation {
     BlobSize { path: String, key: String, recorded: u64, found: u64 },
     /// A file's value is in no format the disk writes.
     UnreadableFile { path: String, message: String },
+    /// InodeDB holds the bytes of a file of a tenant with [`SmallFiles::Bucket`].
+    InlineFile { path: String },
     /// Coordination files exist for a table path that holds no table.
     OrphanCoordination { path: String },
     /// A stock writer that loaded the table set a part aside as broken.
@@ -79,6 +78,7 @@ impl fmt::Display for Violation {
             Violation::MissingBlob { path, key } => write!(f, "{path}: S3 holds no blob {key}"),
             Violation::BlobSize { path, key, recorded, found } => write!(f, "{path}: blob {key} holds {found} bytes, and its record says {recorded}"),
             Violation::UnreadableFile { path, message } => write!(f, "{path}: {message}"),
+            Violation::InlineFile { path } => write!(f, "{path}: InodeDB holds the file's bytes, and the tenant keeps every file in its bucket"),
             Violation::OrphanCoordination { path } => write!(f, "coord/{path}: coordination files for a path that holds no table"),
             Violation::DetachedPart { table, part } => write!(f, "{table}: a stock writer detached {part}"),
             Violation::CheckTableFailed { table, message } => write!(f, "{table}: CHECK TABLE failed: {message}"),
@@ -128,7 +128,8 @@ pub async fn tenant(tenant: &Tenant, key: &str) -> Result<Report, Error> {
     Ok(report)
 }
 
-/// Checks what InodeDB alone shows: parts, counters and coordination files.
+/// Checks parts, counters and coordination files. It asks S3 only for the definitions InodeDB does not hold: a
+/// tenant with [`SmallFiles::Bucket`] needs a catalog from [`Catalog::connect`].
 pub async fn catalog_invariants(catalog: &Catalog) -> Result<Report, Error> {
     let mut report = Report::default();
     let owner = catalog.owner().await?;
@@ -223,38 +224,111 @@ struct Named {
     version: Version,
 }
 
-/// Walks the disk's tree and collects the blobs its files name.
-async fn named_blobs(catalog: &Catalog, s3: &S3Client, key_prefix: &str, report: &mut Report) -> Result<Named, Error> {
-    let mut named = Named::default();
-    let mut spilled: Vec<(String, String)> = Vec::new();
-
+/// Hands every file of the disk's tree to `visit`, as its path and its value, and returns the newest version a
+/// listing reflects.
+async fn walk(catalog: &Catalog, mut visit: impl FnMut(String, Option<&[u8]>)) -> Result<Version, Error> {
+    let mut newest = Version::default();
     let mut directories = vec!["tree".to_string()];
     while let Some(directory) = directories.pop() {
         let Some(listing) = catalog.list_with(&directory, &List { values: true, ..List::default() }).await? else { continue };
-        named.version = named.version.max(listing.newest);
+        newest = newest.max(listing.newest);
         for entry in &listing.entries {
             let path = format!("{directory}/{}", entry.name_lossy());
-            if entry.kind == Kind::Dir {
-                directories.push(path);
-                continue;
+            match entry.kind {
+                Kind::Dir => directories.push(path),
+                _ => visit(path, entry.value.as_deref()),
             }
-            report.files += 1;
-            let Some(bytes) = entry.value.as_deref() else { continue };
-            let record = Value::decode(bytes, &path).and_then(|value| match value.kind {
+        }
+    }
+    Ok(newest)
+}
+
+/// The files of a tenant's disk whose bytes InodeDB holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InlineFiles {
+    /// The files on the disk, by path under the tenant's directory.
+    pub paths: Vec<String>,
+    /// How many files the disk has replaced or removed whose bytes wait in InodeDB's free queue. The disk's blob
+    /// removal clears them: a stock writer's on its own schedule, a worker's in `housekeep`.
+    pub freed: usize,
+}
+
+impl InlineFiles {
+    /// Whether InodeDB holds no file's bytes.
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.freed == 0
+    }
+}
+
+/// Finds the files of a tenant's disk whose bytes InodeDB holds. A tenant that has had [`SmallFiles::Bucket`]
+/// from its first write has none.
+///
+/// It reads InodeDB alone, so whoever answers for what the store holds runs it without a tenant's S3
+/// credentials. The catalog's key needs the `write` grant on the tenant's directory, which InodeDB asks for its
+/// free queue. [`tenant`] reports the files on the disk under a `read` key.
+pub async fn inline_files(catalog: &Catalog) -> Result<InlineFiles, Error> {
+    let mut paths = Vec::new();
+    let mut unreadable = Ok(());
+    let version = walk(catalog, |path, bytes| {
+        let Some(bytes) = bytes else { return };
+        match Value::decode(bytes, &path).and_then(|value| holds_bytes(&value, &path)) {
+            Ok(true) => paths.push(path),
+            Ok(false) => {}
+            Err(error) => unreadable = Err(error),
+        }
+    })
+    .await?;
+    unreadable?;
+    paths.sort();
+
+    let (mut freed, mut unreadable) = (0, Ok(()));
+    each_freed(catalog, version, |value| match holds_bytes(&value, FREE_QUEUE) {
+        Ok(holds) => freed += usize::from(holds),
+        Err(error) => unreadable = Err(error),
+    })
+    .await?;
+    unreadable?;
+    Ok(InlineFiles { paths, freed })
+}
+
+/// Whether InodeDB holds bytes of the file with this value. An empty file has none to hold.
+fn holds_bytes(value: &Value, path: &str) -> Result<bool, Error> {
+    Ok(match value.kind {
+        ValueKind::String => !value.body.is_empty(),
+        ValueKind::Record | ValueKind::Tombstone => !value.record(path)?.inline.is_empty(),
+        ValueKind::Spilled => false,
+    })
+}
+
+/// Walks the disk's tree and collects the blobs its files name.
+async fn named_blobs(catalog: &Catalog, s3: &S3Client, tenant: &Tenant, report: &mut Report) -> Result<Named, Error> {
+    let key_prefix = &tenant.s3.key_prefix();
+    let mut named = Named::default();
+    let mut spilled: Vec<(String, String)> = Vec::new();
+
+    named.version = walk(catalog, |path, bytes| {
+        report.files += 1;
+        let Some(bytes) = bytes else { return };
+        let record = Value::decode(bytes, &path).and_then(|value| {
+            if tenant.small_files == SmallFiles::Bucket && holds_bytes(&value, &path)? {
+                report.violations.push(Violation::InlineFile { path: path.clone() });
+            }
+            match value.kind {
                 ValueKind::Record => value.record(&path).map(Some),
                 ValueKind::Spilled => {
                     spilled.push((path.clone(), String::from_utf8_lossy(&value.body).into_owned()));
                     Ok(None)
                 }
                 ValueKind::String | ValueKind::Tombstone => Ok(None),
-            });
-            match record {
-                Ok(Some(record)) => expect_blobs(&record, key_prefix, &path, &mut named.blobs),
-                Ok(None) => {}
-                Err(error) => report.violations.push(Violation::UnreadableFile { path, message: error.to_string() }),
             }
+        });
+        match record {
+            Ok(Some(record)) => expect_blobs(&record, key_prefix, &path, &mut named.blobs),
+            Ok(None) => {}
+            Err(error) => report.violations.push(Violation::UnreadableFile { path, message: error.to_string() }),
         }
-    }
+    })
+    .await?;
 
     // A spilled record lives in a blob of its own, and names the file's blobs from there.
     for (path, key) in spilled {
@@ -275,11 +349,10 @@ async fn named_blobs(catalog: &Catalog, s3: &S3Client, key_prefix: &str, report:
 /// Checks that S3 holds every blob the disk's files name, at the size their records give.
 async fn blobs(catalog: &Catalog, tenant: &Tenant, report: &mut Report) -> Result<(), Error> {
     let s3 = S3Client::new(&tenant.s3)?;
-    let named = named_blobs(catalog, &s3, &tenant.s3.key_prefix(), report).await?;
-
+    let named = named_blobs(catalog, &s3, tenant, report).await?;
     report.blobs = named.blobs.len();
     let expected: Vec<(String, (u64, String))> = named.blobs.into_iter().collect();
-    for chunk in expected.chunks(S3_CONCURRENCY) {
+    for chunk in expected.chunks(CONCURRENCY) {
         let sizes = try_join_all(chunk.iter().map(|(key, _)| s3.size(key))).await?;
         for ((key, (recorded, path)), found) in chunk.iter().zip(sizes) {
             match found {
@@ -329,14 +402,14 @@ impl fmt::Display for Orphans {
 /// up to the tree's version: a removed directory's files join the queue a moment after the removal. A blob that
 /// has left S3 by the end was freed and deleted meanwhile, and is left out. The count is exact on a tenant no
 /// writer is working on; beside a writer, a blob uploaded and not yet committed counts as an orphan. `key` needs
-/// the `read` grant on the tenant's directory.
+/// the `write` grant on the tenant's directory, which InodeDB asks for its free queue.
 pub async fn orphans(tenant: &Tenant, key: &str) -> Result<Orphans, Error> {
     let catalog = Catalog::connect(tenant, key).await?;
     let s3 = S3Client::new(&tenant.s3)?;
     let key_prefix = tenant.s3.key_prefix();
     let stored = s3.list(&key_prefix).await?;
 
-    let named = named_blobs(&catalog, &s3, &key_prefix, &mut Report::default()).await?;
+    let named = named_blobs(&catalog, &s3, tenant, &mut Report::default()).await?;
     let freed = freed_blobs(&catalog, &s3, &key_prefix, named.version).await?;
     let named: HashSet<String> = named.blobs.into_keys().chain(named.records).collect();
 
@@ -360,46 +433,55 @@ pub async fn orphans(tenant: &Tenant, key: &str) -> Result<Orphans, Error> {
 /// The blobs that the files in InodeDB's free queue name, once the queue holds every file freed at or before
 /// the version `through`.
 async fn freed_blobs(catalog: &Catalog, s3: &S3Client, key_prefix: &str, through: Version) -> Result<HashSet<String>, Error> {
+    let mut keys = HashSet::new();
+    let mut spilled = Vec::new();
+    each_freed(catalog, through, |value| match value.kind {
+        ValueKind::Record => {
+            if let Ok(record) = value.record(FREE_QUEUE) {
+                keys.extend(record.object_keys(key_prefix));
+            }
+        }
+        ValueKind::Spilled => spilled.push(String::from_utf8_lossy(&value.body).into_owned()),
+        ValueKind::String | ValueKind::Tombstone => {}
+    })
+    .await?;
+    for key in spilled {
+        if let Some(Ok(record)) = s3.get(&key).await?.map(|body| Record::parse(&body, FREE_QUEUE)) {
+            keys.extend(record.object_keys(key_prefix));
+        }
+        keys.insert(key);
+    }
+    Ok(keys)
+}
+
+/// What errors call the free queue, whose entries have no path.
+const FREE_QUEUE: &str = "the free queue";
+
+/// Hands the value of every file in InodeDB's free queue to `visit`, once the queue holds every file freed at or
+/// before the version `through`.
+async fn each_freed(catalog: &Catalog, through: Version, mut visit: impl FnMut(Value)) -> Result<(), Error> {
     const PAGE: u32 = 1_000;
-    const QUEUE: &str = "the free queue";
     const CATCH_UP: Duration = Duration::from_secs(30);
     let started = Instant::now();
     loop {
-        let mut keys = HashSet::new();
-        let mut after: Option<Bytes> = None;
-        let freed_through = loop {
-            let page = catalog.client().list_freed(after.as_deref(), PAGE).await?;
-            for entry in &page.entries {
-                // A freed directory or string value names no blob.
-                let Some(Ok(value)) = entry.value.as_deref().map(|bytes| Value::decode(bytes, QUEUE)) else { continue };
-                match value.kind {
-                    ValueKind::Record => {
-                        if let Ok(record) = value.record(QUEUE) {
-                            keys.extend(record.object_keys(key_prefix));
-                        }
-                    }
-                    ValueKind::Spilled => {
-                        let key = String::from_utf8_lossy(&value.body).into_owned();
-                        if let Some(Ok(record)) = s3.get(&key).await?.map(|body| Record::parse(&body, QUEUE)) {
-                            keys.extend(record.object_keys(key_prefix));
-                        }
-                        keys.insert(key);
-                    }
-                    ValueKind::String | ValueKind::Tombstone => {}
-                }
-            }
-            match page.next {
-                Some(next) => after = Some(next),
-                None => break page.freed_through,
-            }
-        };
+        let freed_through = catalog.client().list_freed(None, 1).await?.freed_through;
         if freed_through >= through {
-            return Ok(keys);
+            break;
         }
         if started.elapsed() > CATCH_UP {
             return Err(Error::Other(format!("the free queue holds what was freed through version {freed_through}, short of {through}, after {CATCH_UP:?}")));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut after: Option<Bytes> = None;
+    loop {
+        let page = catalog.client().list_freed(after.as_deref(), PAGE).await?;
+        // A freed directory has no value, and a coordination file's is in a format of its own.
+        page.entries.iter().filter_map(|entry| Value::decode(entry.value.as_deref()?, FREE_QUEUE).ok()).for_each(&mut visit);
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return Ok(()),
+        }
     }
 }
 

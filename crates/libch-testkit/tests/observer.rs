@@ -10,7 +10,7 @@ use libch::observe::{Ended, Failure, Kind, Observer, Report, Work};
 use libch::pool::{Pool, PoolOptions};
 use libch::worker::{OpWriter, WorkerCommand};
 use libch::writer::{Budget, Insert, MergeCandidate, TableName};
-use libch::{Error, Outcome, PartInfo, S3Location, Tenant, Writer};
+use libch::{Error, Outcome, PartInfo, S3Credentials, S3Location, SmallFiles, Tenant, UrlStyle, Writer};
 
 /// Keeps every report it hears.
 #[derive(Default)]
@@ -44,9 +44,10 @@ fn tenant() -> Tenant {
             bucket: "libch".into(),
             prefix: "tenants/t1".into(),
             region: "us-east-1".into(),
-            access_key: "access".into(),
-            secret_key: "secret".into(),
+            url_style: UrlStyle::Path,
+            credentials: S3Credentials { access_key: "access".into(), secret_key: "secret".into(), session_token: None },
         },
+        small_files: SmallFiles::InodeDb,
     }
 }
 

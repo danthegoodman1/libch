@@ -153,7 +153,12 @@ async fn revoking_everything_ends_every_key() {
 async fn a_tenant_without_a_directory_holds_no_place() {
     let stack = stack().await;
     let cache = cache(KeyPolicy::default()).await;
-    let absent = Tenant { store: stack.inodedb_endpoint.clone(), root: format!("tenants/absent-{:016x}/disk", rand::random::<u64>()), s3: stack.s3("absent") };
+    let absent = Tenant {
+        store: stack.inodedb_endpoint.clone(),
+        root: format!("tenants/absent-{:016x}/disk", rand::random::<u64>()),
+        s3: stack.s3("absent"),
+        small_files: stack.small_files,
+    };
     assert!(cache.key(&absent).await.is_err());
     assert_eq!(cache.stats(), KeyStats::default());
 }

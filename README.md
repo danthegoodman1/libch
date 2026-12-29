@@ -61,6 +61,7 @@ libch is published to crates.io as [`libch`](https://crates.io/crates/libch) fro
 - **Exactly-once needs tokens.** Every table an insert reaches keeps deduplication tokens (`non_replicated_deduplication_window`), or the writer waives exactly-once.
 - **A source part and its views' parts commit one after another.** A retry under the token completes an insert that died between them.
 - **`plan` loads every part of its table.** That costs about half a millisecond of CPU a part on every call, where a stock server pays it once at boot, so a caller plans the tables the catalog names as crowded and keeps them compacted.
+- **InodeDB holds small files unless a tenant says otherwise.** Files of up to 16 KiB live in the store, rows and all. `SmallFiles::Bucket` keeps a tenant's contents in its bucket, at a request to S3 for each file ([OPERATING.md](OPERATING.md), section S3).
 - **The sandbox needs Linux 6.12.** It confines a worker by file, port, signal and system call; which hosts a worker reaches is for the network to say.
 
 [PLAN.md](PLAN.md) holds the goal, the phases, and the evidence for each.
@@ -76,6 +77,7 @@ libch is published to crates.io as [`libch`](https://crates.io/crates/libch) fro
 | `crates/libch/benches` | The benchmarks that write [BENCHMARKS.md](BENCHMARKS.md). |
 | `demo` | `libch-demo`, the high-tenant recipe end to end, and `demo/run`, which starts its large runs. |
 | `scripts/dev-up`, `scripts/dev-down` | libch's own dev stack: InodeDB on port 7170 and s3proxy on port 11211. |
+| `scripts/strict-s3-up` | An S3 service that takes temporary credentials and virtual-hosted URLs alone, as a new Tigris bucket does. |
 | `scripts/fork-setup`, `scripts/fork-build` | The worker's branch of the fork: a git worktree at `fork/ClickHouse` and its build at `fork/build`. |
 | `scripts/soak`, `scripts/mutants` | The differential soak, and planted bugs that the tests must catch. |
 | `bighouse.rev`, `fork.rev`, `inodedb.rev` | The BigHouse commit, the commit of the fork's `libch-worker` branch, and the InodeDB commit whose server the dev stack runs, that this code runs against. |
@@ -109,6 +111,8 @@ Every test that needs the stack runs a preflight first and fails with what to st
 | `cargo test` | The suite: about six minutes on a freshly wiped stack. |
 | `LIBCH_SANDBOX=1 cargo test` | The suite with every worker in the sandbox. |
 | `LIBCH_FORK=1 cargo test` | The suite with every worker forking a child for each operation. |
+| `LIBCH_BUCKET_ONLY=1 cargo test` | The suite with every tenant's small files in the bucket. |
+| `scripts/strict-s3-up && (. .dev/strict-s3/env && cargo test -p libch --test temporary_credentials -- --ignored)` | Writes, compaction and reads with temporary credentials. |
 | `cargo test -p libch --test pool_tenants -- --ignored` | Sixty-four tenants at once through one pool. |
 | `LIBCH_KILL_ROUNDS=1000 cargo test -p libch --test worker_kill_loop` | The kill loop at the plan's length. |
 | `LIBCH_FORK_OPERATIONS=10000 cargo test -p libch --test worker_fork a_parent_serves` | Ten thousand operations through one forking worker. |
@@ -117,6 +121,8 @@ Every test that needs the stack runs a preflight first and fails with what to st
 | `scripts/mutants` | Each planted bug in turn, about an hour of builds. |
 | `demo/run gate`, `demo/run kills`, `demo/run wide` | The demo's large runs, each from an empty stack: 1,000 tenants and 100,000,000 rows, the same with insert workers killed mid-operation, and 10,000 tenants. `--tmpfs` keeps the InodeDB store in memory. `LIBCH_INODEDB_BIN` runs another InodeDB server in place of BigHouse's. |
 | `cargo bench --bench stock`, `cargo bench --bench operations` | The benchmarks. They refuse to record on a busy machine. |
+
+The `LIBCH_S3_*` variables point the tests at another S3 service: `ENDPOINT`, `BUCKET`, `REGION`, `ACCESS_KEY`, `SECRET_KEY`, `SESSION_TOKEN`, and `VIRTUAL_HOSTED=1` for a bucket named in the host. With temporary credentials for a bucket on Tigris, `temporary_credentials` shows that libch works there. `LIBCH_S3_CACHE_ENDPOINT`, `LIBCH_S3_CACHE_ACCESS_KEY` and `LIBCH_S3_CACHE_SECRET_KEY` add a reader through a path-style cache.
 
 ## License
 

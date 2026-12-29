@@ -149,7 +149,12 @@ fn echo(request: &pb::Request, operation: pb::request::Operation, report: &Repor
     match operation {
         pb::request::Operation::Describe(describe) => {
             let tenant = request.tenant.clone().unwrap_or_default();
-            let s3 = tenant.s3.unwrap_or_default();
+            let (small_files, s3) = match tenant.storage {
+                Some(pb::tenant::Storage::S3(s3)) => ("inodedb", s3),
+                Some(pb::tenant::Storage::BucketOnly(s3)) => ("bucket", s3),
+                None => ("none", pb::S3::default()),
+            };
+            let url_style = s3.url_style().as_str_name();
             let parts = if describe.parts {
                 vec![
                     pb::Part { name: "all_1_1_0".into(), partition_id: "all".into(), min_block: 1, max_block: 1, level: 0, mutation: 0, active: false },
@@ -161,7 +166,8 @@ fn echo(request: &pb::Request, operation: pb::request::Operation, report: &Repor
             let tables = vec![
                 pb::Table {
                     name: name(&tenant.inodedb_endpoint, &tenant.inodedb_key),
-                    uuid: [s3.endpoint, s3.bucket, s3.prefix, s3.region, s3.access_key, s3.secret_key].join("|"),
+                    uuid: [&s3.endpoint, &s3.bucket, &s3.prefix, &s3.region, &s3.access_key, &s3.secret_key, &s3.session_token, url_style, small_files]
+                        .join("|"),
                     kind: pb::table::Kind::Table as i32,
                     engine: request.settings_xml.clone(),
                     views: vec![pb::View { view: name("d", "daily_mv"), target: name("d", "daily") }],

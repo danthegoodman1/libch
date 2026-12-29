@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use libch::SmallFiles;
 use libch::inodedb::{Grant, Op};
 use libch::s3::S3Client;
 use libch::stock::{Blank, Exclusive, Fleet};
@@ -20,7 +21,7 @@ static ONE_FLEET: Mutex<()> = Mutex::const_new(());
 /// stack's S3 service drops connections under the burst that four servers scanning at once make, and
 /// ClickHouse's retries of those would stall a query for tens of seconds.
 async fn tenant_with_a_large_table(stack: &libch_testkit::Stack, parts: u64) -> (TenantFixture, String) {
-    let fixture = TenantFixture::create(stack).await.unwrap();
+    let fixture = TenantFixture::create_with(stack, SmallFiles::InodeDb).await.unwrap();
     let writer = Exclusive::start(&stack.stock_env(), &fixture.tenant, &fixture.key).await.unwrap();
     writer.execute("CREATE DATABASE d").await.unwrap();
     writer
