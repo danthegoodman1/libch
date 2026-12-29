@@ -53,6 +53,13 @@ impl S3Client {
         Ok(S3Client { bucket, credentials: location.credentials.clone(), http })
     }
 
+    /// The key, unless a URL would name another object by it: a leading slash and the segments `.` and `..` move
+    /// a URL's path.
+    fn nameable(key: &str) -> Result<&str, Error> {
+        let moves = key.starts_with('/') || key.split('/').any(|segment| matches!(segment, "." | ".."));
+        if moves { Err(Error::S3(format!("no URL names the key `{key}`"))) } else { Ok(key) }
+    }
+
     /// Signs a request as of now and sends it.
     async fn send(&self, method: Method, url: Url, body: Option<Bytes>) -> Result<Response, Error> {
         let signed = sigv4::headers(&method, &url, self.bucket.region(), &self.credentials, body.as_deref().unwrap_or_default(), OffsetDateTime::now_utc())?;
@@ -66,7 +73,7 @@ impl S3Client {
 
     /// The object's size, or `None` when no such object exists.
     pub async fn size(&self, key: &str) -> Result<Option<u64>, Error> {
-        let response = self.send(Method::HEAD, self.bucket.head_object(None, key).sign(UNSIGNED), None).await?;
+        let response = self.send(Method::HEAD, self.bucket.head_object(None, S3Client::nameable(key)?).sign(UNSIGNED), None).await?;
         match response.status() {
             StatusCode::NOT_FOUND => Ok(None),
             status if status.is_success() => {
@@ -79,7 +86,7 @@ impl S3Client {
 
     /// The object's bytes, or `None` when no such object exists.
     pub async fn get(&self, key: &str) -> Result<Option<Bytes>, Error> {
-        let response = self.send(Method::GET, self.bucket.get_object(None, key).sign(UNSIGNED), None).await?;
+        let response = self.send(Method::GET, self.bucket.get_object(None, S3Client::nameable(key)?).sign(UNSIGNED), None).await?;
         match response.status() {
             StatusCode::NOT_FOUND => Ok(None),
             status if status.is_success() => Ok(Some(response.bytes().await?)),
@@ -88,13 +95,13 @@ impl S3Client {
     }
 
     pub async fn put(&self, key: &str, bytes: Bytes) -> Result<(), Error> {
-        let response = self.send(Method::PUT, self.bucket.put_object(None, key).sign(UNSIGNED), Some(bytes)).await?;
+        let response = self.send(Method::PUT, self.bucket.put_object(None, S3Client::nameable(key)?).sign(UNSIGNED), Some(bytes)).await?;
         if response.status().is_success() { Ok(()) } else { Err(refused(&format!("PUT {key}"), response).await) }
     }
 
     /// Deletes an object. Deleting one that is absent succeeds, as S3 has it.
     pub async fn delete(&self, key: &str) -> Result<(), Error> {
-        let response = self.send(Method::DELETE, self.bucket.delete_object(None, key).sign(UNSIGNED), None).await?;
+        let response = self.send(Method::DELETE, self.bucket.delete_object(None, S3Client::nameable(key)?).sign(UNSIGNED), None).await?;
         if response.status().is_success() || response.status() == StatusCode::NOT_FOUND {
             Ok(())
         } else {
@@ -151,4 +158,20 @@ async fn refused(request: &str, response: Response) -> Error {
     let body = response.text().await.unwrap_or_default();
     let code = body.split_once("<Code>").and_then(|(_, rest)| rest.split_once("</Code>")).map(|(code, _)| format!(" ({code})")).unwrap_or_default();
     Error::S3(format!("{request} answered {status}{code}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Url::join` would send each of these to another object, and the third to another host.
+    #[test]
+    fn a_key_no_url_names_is_refused_before_a_request() {
+        for key in ["/report", "a/../report", "//host/report", "a/."] {
+            assert!(S3Client::nameable(key).is_err(), "{key}");
+        }
+        for key in ["report", "a//b", "a/..b", "tenants/1/abc/def", ""] {
+            assert_eq!(S3Client::nameable(key).unwrap(), key);
+        }
+    }
 }

@@ -9,6 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use libch::catalog::{Catalog, CrowdedPartitions, PartitionParts};
 use libch::check::{self, Violation};
+use libch::disk::Value;
 use libch::inodedb::{Client, Grant, Kind, List, Op};
 use libch::s3::S3Client;
 use libch::stock::{Blank, Exclusive, Fleet, StockWriter, StockWriterOptions};
@@ -57,10 +58,8 @@ async fn insert(writer: &impl Writer, index: u64) {
 /// What stands for the path of a file in InodeDB's free queue, which has none.
 const FREED: &str = "a freed file";
 
-/// The paths under a tenant's directory whose InodeDB value holds `text`, coordination files and freed files
-/// included.
-async fn values_holding(client: &Client, text: &str) -> Vec<String> {
-    let holds = |value: Option<&[u8]>| value.is_some_and(|value| value.windows(text.len()).any(|window| window == text.as_bytes()));
+/// Every value InodeDB holds under a tenant's directory, with its path: coordination files' and freed files' too.
+async fn values(client: &Client) -> Vec<(String, Bytes)> {
     let mut found = Vec::new();
     let mut directories = vec![String::new()];
     while let Some(directory) = directories.pop() {
@@ -68,20 +67,26 @@ async fn values_holding(client: &Client, text: &str) -> Vec<String> {
             let path = format!("{directory}/{}", entry.name_lossy()).trim_start_matches('/').to_string();
             if entry.kind == Kind::Dir {
                 directories.push(path);
-            } else if holds(entry.value.as_deref()) {
-                found.push(path);
+            } else {
+                found.extend(entry.value.map(|value| (path, value)));
             }
         }
     }
     let mut after = None;
     loop {
         let page = client.list_freed(after.as_deref(), 1_000).await.unwrap();
-        found.extend(page.entries.iter().filter(|entry| holds(entry.value.as_deref())).map(|_| FREED.to_string()));
+        found.extend(page.entries.into_iter().filter_map(|entry| Some((FREED.to_string(), entry.value?))));
         match page.next {
             Some(next) => after = Some(next),
             None => return found,
         }
     }
+}
+
+/// The paths whose InodeDB value holds `text`.
+async fn values_holding(client: &Client, text: &str) -> Vec<String> {
+    let holds = |value: &[u8]| value.windows(text.len()).any(|window| window == text.as_bytes());
+    values(client).await.into_iter().filter(|(_, value)| holds(value)).map(|(path, _)| path).collect()
 }
 
 /// Fails when InodeDB holds a file's bytes, or the rows' text anywhere.
@@ -263,6 +268,15 @@ async fn the_catalog_reads_a_bucket_only_tenant() {
         }
     }
     assert!(store_alone.crowded_partitions(5).await.unwrap().is_empty(), "the merged parts' sources are covered");
+
+    // A count whose object S3 holds cut short is an error, and never a smaller count.
+    let part = catalog.part_set(&table).await.unwrap().active[0].name();
+    let path = format!("tree/{}/{part}/count.txt", table.data_path());
+    let value = Value::decode(&catalog.client().read(path.as_str()).await.unwrap().value, &path).unwrap();
+    let key = &value.record(&path).unwrap().object_keys(&fixture.tenant.s3.key_prefix())[0];
+    S3Client::new(&fixture.tenant.s3).unwrap().put(key, Bytes::from_static(b"6")).await.unwrap();
+    let error = catalog.rows(&table).await.unwrap_err();
+    assert!(error.to_string().contains("S3 holds 1"), "{error}");
 }
 
 /// A tenant with a bucket of its own can do without a prefix.
@@ -271,8 +285,7 @@ async fn a_tenant_without_a_prefix_has_the_whole_bucket() {
     let stack = stack().await;
     let fixture = TenantFixture::create_with(stack, SmallFiles::Bucket).await.unwrap();
     // The fixture keeps its prefix, because it ends by deleting every object under it, and this bucket holds other
-    // tests' tenants. The drop below removes this tenant's tables, and leaves four small definitions of ClickHouse's
-    // own databases.
+    // tests' tenants. This test deletes what it wrote by name.
     let mut tenant = fixture.tenant.clone();
     tenant.s3.prefix.clear();
     Exclusive::run(&stack.stock_env(), &tenant, &fixture.key, &SCHEMA).await.unwrap();
@@ -295,5 +308,13 @@ async fn a_tenant_without_a_prefix_has_the_whole_bucket() {
     let fleet = Fleet::assign(vec![Blank::boot(&stack.stock_env()).await.unwrap()], &tenant, &read_key).await.unwrap();
     assert_eq!(fleet.query("SELECT count() FROM d.notes").await.unwrap().trim(), "60");
     fleet.stop().await.unwrap();
-    Exclusive::run(&stack.stock_env(), &tenant, &fixture.key, &["DROP DATABASE d SYNC"]).await.unwrap();
+
+    let s3 = S3Client::new(&tenant.s3).unwrap();
+    for (path, value) in values(&fixture.client().await.unwrap()).await {
+        // A coordination file's value is in a format of its own, and names no blob.
+        let Some(record) = Value::decode(&value, &path).ok().and_then(|value| value.record(&path).ok()) else { continue };
+        for key in record.object_keys("") {
+            s3.delete(&key).await.unwrap();
+        }
+    }
 }

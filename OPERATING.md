@@ -49,11 +49,14 @@ Names stay in InodeDB, and some come from data: a part's name holds its partitio
 
 - Mint them to outlast an operation's wait for its turn and its deadline (10 minutes unless `with_deadline` says otherwise), and a server's whole life.
 - An operation whose credentials run out before its last request to S3 fails with an `Err` that gives S3's code. What it had committed stays, as an insert's part does when its view's target fails. Send it again under the same token with new credentials.
+- A server whose reads S3 refuses fails to attach, and one that has attached keeps the parts it had. No part is set aside as broken, so a server with new credentials finds them all.
 - Workers and the exclusive writer read, write, delete and list. Read-only servers and `Catalog` read. `check::tenant` reads, and `check::orphans` lists as well.
 
 libch signs its requests in their headers and shows no credential in an error or in `Debug` output. A server's directory holds its config, credentials included, and is its user's alone.
 
 **URL style.** `UrlStyle::VirtualHosted` names the bucket in the host, as buckets on Tigris created since February 19, 2025 need: set `endpoint` to `https://t3.storage.dev` and `region` to `auto`. An egress policy by host then has to allow `{bucket}.t3.storage.dev`. `UrlStyle::Path` names it in the path, as most caches and self-hosted services take it. Blob keys are the same in both, so writers can use the bucket while readers of the same tenant go through a cache: give the readers a `Tenant` that differs in `s3.endpoint`, `s3.url_style` and `s3.credentials`.
+
+**Consistency.** Give a tenant a bucket where every worker and server reads what another has just written. ClickHouse takes a part whose object is missing for a broken one: a reader answers without it, and a stock writer that attaches moves it to `detached`. On Tigris, single-region and multi-region buckets are consistent from every region. Global and dual-region buckets are consistent within one region, so keep such a tenant's workers and servers together.
 
 ## The pool
 

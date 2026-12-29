@@ -337,8 +337,12 @@ impl Catalog {
             return Ok(record.inline);
         }
         let mut bytes = Vec::new();
-        for key in record.object_keys(&blobs.location.key_prefix()) {
-            bytes.extend_from_slice(&s3.get(&key).await?.ok_or_else(|| stored(&key))?);
+        for (blob, key) in record.blobs.iter().zip(record.object_keys(&blobs.location.key_prefix())) {
+            let stored = s3.get(&key).await?.ok_or_else(|| stored(&key))?;
+            if stored.len() as u64 != blob.size {
+                return Err(Error::format(path, format!("records {} bytes for the blob `{key}`, and S3 holds {}", blob.size, stored.len())));
+            }
+            bytes.extend_from_slice(&stored);
         }
         Ok(bytes)
     }
