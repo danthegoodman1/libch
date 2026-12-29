@@ -60,10 +60,19 @@ async fn four_servers_answer_as_parallel_replicas() {
     assert_eq!(served, ["d", "default"]);
     assert!(fleet.left_out().is_empty());
 
-    let answer = fleet.query("SELECT count(), sum(v), uniqExact(k) FROM d.big FORMAT TSV").await.unwrap();
-    assert_eq!(answer, expected, "the fleet answers as the writer did");
-    let marks = fleet.marks_read().await.unwrap();
-    assert!(marks.iter().all(|&read| read > 0), "each server read a share of the marks: {marks:?}");
+    // The servers take marks as they ask for them, so on a busy machine a slow one can find none left.
+    let mut before = fleet.marks_read().await.unwrap();
+    for tries_left in (0..5).rev() {
+        let answer = fleet.query("SELECT count(), sum(v), uniqExact(k) FROM d.big FORMAT TSV").await.unwrap();
+        assert_eq!(answer, expected, "the fleet answers as the writer did");
+        let after = fleet.marks_read().await.unwrap();
+        let marks: Vec<u64> = after.iter().zip(&before).map(|(after, before)| after - before).collect();
+        if marks.iter().all(|&read| read > 0) {
+            break;
+        }
+        assert!(tries_left > 0, "each server read a share of one query's marks: {marks:?}");
+        before = after;
+    }
 
     // Every server holds the tenant's tables, and refuses to write them.
     for server in fleet.servers() {

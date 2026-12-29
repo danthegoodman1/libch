@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use libch::check::{self, Violation};
+use libch::check;
 use libch::disk::Value;
 use libch::inodedb::Grant;
 use libch::stock::{Blank, Exclusive, Fleet, StockEnv, StockWriter, StockWriterOptions};
@@ -122,10 +122,10 @@ async fn a_server_that_attaches_through_refused_reads_fails_and_breaks_no_part()
 
     setup.assert_whole(&env, "30").await;
 
-    // `CHECK TABLE` reads the rows as well, and passes none it was refused.
+    // `CHECK TABLE` reads the rows as well. One that S3 refuses neither passes the table nor calls it damaged.
     setup.refuse(&setup.parts[1], "data.bin").await;
-    let violations = check::stock_load(&env, through, &fixture.key).await.unwrap();
-    assert!(matches!(&violations[..], [Violation::CheckTableFailed { message, .. }] if message.contains("Access Denied")), "{violations:?}");
+    let violations = check::stock_load(&env, through, &fixture.key).await;
+    assert_refused("a check", violations.map(|violations| format!("{violations:?}")));
     setup.refuse_nothing();
     assert_eq!(check::stock_load(&env, through, &fixture.key).await.unwrap(), []);
 }

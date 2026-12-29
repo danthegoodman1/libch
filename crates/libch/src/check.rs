@@ -492,7 +492,8 @@ fn expect_blobs(record: &Record, key_prefix: &str, path: &str, expected: &mut Ha
 }
 
 /// Has a fresh stock exclusive writer load the disk, and reports what it rejects: parts it sets aside as
-/// broken, and tables that fail `CHECK TABLE`.
+/// broken, and tables that fail `CHECK TABLE`. A check that S3 keeps from reading a table says nothing of the
+/// table, so it ends in an `Err`, as when the tenant's credentials have run out.
 ///
 /// Starting the writer fences every other writer of the disk, and the disk stays the writer's afterwards:
 /// `OpWriter::share` hands it back to operations. `key` needs the `write` grant.
@@ -514,6 +515,9 @@ pub async fn stock_load(env: &StockEnv, tenant: &Tenant, key: &str) -> Result<Ve
     }
 }
 
+/// ClickHouse's code for a request that S3 refused or failed.
+const S3_ERROR: i32 = 499;
+
 async fn stock_check(writer: &Exclusive, table: &TableName, violations: &mut Vec<Violation>) -> Result<(), Error> {
     let detached = writer
         .execute(&format!(
@@ -528,7 +532,7 @@ async fn stock_check(writer: &Exclusive, table: &TableName, violations: &mut Vec
     match writer.server().query_with(&format!("CHECK TABLE {}", table.quoted()), &[("check_query_single_value_result", "1")]).await {
         Ok(answer) if answer.trim() == "1" => {}
         Ok(answer) => violations.push(Violation::CheckTableFailed { table: table.clone(), message: format!("answered `{}`", answer.trim()) }),
-        Err(Error::ClickHouse { message, .. }) => violations.push(Violation::CheckTableFailed { table: table.clone(), message }),
+        Err(Error::ClickHouse { code, message }) if code != S3_ERROR => violations.push(Violation::CheckTableFailed { table: table.clone(), message }),
         Err(error) => return Err(error),
     }
     Ok(())
